@@ -12,12 +12,12 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use clap::Parser;
 use config::Config;
 use docker::DockerService;
 use oauth::OAuthState;
 use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    StreamableHttpServerConfig, StreamableHttpService,
+    session::local::{LocalSessionManager, SessionConfig},
 };
 use templates::TemplateRegistry;
 use tools::SandboxServer;
@@ -51,6 +51,19 @@ async fn healthz(State(state): State<HealthState>) -> impl IntoResponse {
     }
 }
 
+fn local_session_manager_without_sse_priming() -> LocalSessionManager {
+    let mut session_config = SessionConfig::default();
+    session_config.sse_retry = None;
+
+    let mut session_manager = LocalSessionManager::default();
+    session_manager.session_config = session_config;
+    session_manager
+}
+
+fn streamable_http_config_without_sse_priming() -> StreamableHttpServerConfig {
+    StreamableHttpServerConfig::default().with_sse_retry(None)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Load local .env file if present (Docker Compose injects env vars directly).
@@ -62,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cfg = Config::parse().normalized();
+    let cfg = Config::load()?;
 
     if cfg.oauth_enabled && cfg.oauth_password.is_none() {
         tracing::warn!(
@@ -90,8 +103,8 @@ async fn main() -> anyhow::Result<()> {
                 templates_for_mcp.clone(),
             ))
         },
-        LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
+        local_session_manager_without_sse_priming().into(),
+        streamable_http_config_without_sse_priming(),
     );
 
     let oauth_state = OAuthState::new(cfg.clone());
@@ -140,6 +153,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         bind = %cfg.bind,
         public_url = %cfg.public_url,
+        mode = %cfg.mode_label(),
+        backend = ?cfg.backend,
         oauth_enabled = cfg.oauth_enabled,
         docker_host = ?cfg.docker_host,
         docker_managed_only = cfg.docker_managed_only,
@@ -151,4 +166,151 @@ async fn main() -> anyhow::Result<()> {
 
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use rmcp::{
+        ServerHandler,
+        model::{ServerCapabilities, ServerConfig},
+    };
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    #[derive(Clone)]
+    struct TestServer;
+
+    impl ServerHandler for TestServer {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+    }
+
+    fn mcp_post(session_id: Option<&str>, body: Value) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("http://localhost/mcp")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(session_id) = session_id {
+            builder = builder
+                .header("mcp-session-id", session_id)
+                .header("mcp-protocol-version", "2025-11-25");
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    }
+
+    async fn collect_body(response: axum::http::Response<Body>) -> String {
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(5),
+            to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("timed out reading MCP response body")
+        .expect("failed to read MCP response body");
+        String::from_utf8(bytes.to_vec()).expect("MCP response body is not UTF-8")
+    }
+
+    fn assert_first_sse_event_has_json_payload(body: &str) -> Value {
+        let first_data = body
+            .lines()
+            .find_map(|line| line.strip_prefix("data:"))
+            .expect("SSE response did not contain a data event");
+        let first_data = first_data.trim();
+        assert!(
+            !first_data.is_empty(),
+            "SSE response started with an empty priming event: {body:?}"
+        );
+        serde_json::from_str(first_data).expect("first SSE event was not JSON")
+    }
+
+    #[tokio::test]
+    async fn initialize_and_tools_list_do_not_start_with_sse_priming_event() {
+        let service = StreamableHttpService::<TestServer, LocalSessionManager>::new(
+            || Ok(TestServer),
+            local_session_manager_without_sse_priming().into(),
+            streamable_http_config_without_sse_priming(),
+        );
+
+        let init_response = service
+            .clone()
+            .oneshot(mcp_post(
+                None,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "mcp", "version": "0.1.0"}
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(init_response.status(), StatusCode::OK);
+        assert_eq!(
+            init_response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/event-stream")
+        );
+        let session_id = init_response
+            .headers()
+            .get("mcp-session-id")
+            .expect("initialize response did not include Mcp-Session-Id")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let init_json = assert_first_sse_event_has_json_payload(
+            &collect_body(init_response.map(Body::new)).await,
+        );
+        assert_eq!(init_json["id"], 1);
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
+
+        let initialized_response = service
+            .clone()
+            .oneshot(mcp_post(
+                Some(&session_id),
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(initialized_response.status(), StatusCode::ACCEPTED);
+
+        let list_response = service
+            .clone()
+            .oneshot(mcp_post(
+                Some(&session_id),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/list",
+                    "params": {}
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list_response.status(), StatusCode::OK);
+        assert_eq!(
+            list_response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/event-stream")
+        );
+        let list_json = assert_first_sse_event_has_json_payload(
+            &collect_body(list_response.map(Body::new)).await,
+        );
+        assert_eq!(list_json["id"], 2);
+        assert!(list_json["result"]["tools"].is_array());
+    }
 }
