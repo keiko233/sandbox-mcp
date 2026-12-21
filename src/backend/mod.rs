@@ -9,7 +9,6 @@ use tokio::sync::mpsc;
 
 use crate::config::TargetSpec;
 
-#[expect(dead_code, reason = "wired by /readyz commit")]
 #[derive(Debug, Clone, Serialize)]
 pub struct TargetHealth {
     pub id: String,
@@ -96,7 +95,6 @@ pub struct LogsRequest {
     pub timestamps: bool,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 #[derive(Debug, Clone)]
 pub struct PtyOpenRequest {
     pub command: Vec<String>,
@@ -107,7 +105,6 @@ pub struct PtyOpenRequest {
     pub rows: u16,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 #[derive(Debug)]
 pub enum PtyEvent {
     Output(Vec<u8>),
@@ -115,14 +112,12 @@ pub enum PtyEvent {
     Error(String),
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 pub trait PtyControl: Send + Sync {
     fn write<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<()>>;
     fn resize(&self, cols: u16, rows: u16) -> BoxFuture<'_, Result<()>>;
     fn close(&self) -> BoxFuture<'_, Result<()>>;
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 pub struct PtyAttachment {
     pub control: Arc<dyn PtyControl>,
     pub output: mpsc::Receiver<PtyEvent>,
@@ -131,14 +126,12 @@ pub struct PtyAttachment {
 /// Operations against a sandbox target across all runtime modes (`dynamic`, `fixed-single`, `fixed-multi`).
 pub trait TargetTransport: Send + Sync {
     fn ping(&self) -> BoxFuture<'_, Result<String>>;
-    #[expect(dead_code, reason = "wired by /readyz commit")]
     fn check_target<'a>(&'a self, target: &'a TargetSpec) -> BoxFuture<'a, Result<TargetHealth>>;
     fn exec_command<'a>(
         &'a self,
         target: &'a TargetSpec,
         req: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecResult>>;
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     fn open_pty<'a>(
         &'a self,
         target: &'a TargetSpec,

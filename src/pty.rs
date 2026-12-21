@@ -13,7 +13,6 @@ use crate::{
     config::{PtyConfig, TargetSpec},
 };
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 #[derive(Debug, Clone, Serialize)]
 pub struct PtySessionSummary {
     pub session_id: String,
@@ -26,7 +25,6 @@ pub struct PtySessionSummary {
     pub last_error: Option<String>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 #[derive(Debug, Clone, Serialize)]
 pub struct PtyReadResult {
     pub session_id: String,
@@ -37,7 +35,6 @@ pub struct PtyReadResult {
     pub last_error: Option<String>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 #[derive(Debug, Clone, Serialize)]
 pub struct PtyWriteResult {
     pub session_id: String,
@@ -46,7 +43,6 @@ pub struct PtyWriteResult {
     pub read: Option<PtyReadResult>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 #[derive(Debug, Clone, Default)]
 pub struct OpenSessionParams {
     pub command: Option<Vec<String>>,
@@ -57,7 +53,6 @@ pub struct OpenSessionParams {
     pub rows: Option<u16>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 #[derive(Debug)]
 struct PtyRingBuffer {
     buf: VecDeque<u8>,
@@ -65,7 +60,6 @@ struct PtyRingBuffer {
     total_written: u64,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 impl PtyRingBuffer {
     fn new(capacity: usize) -> Self {
         Self {
@@ -126,7 +120,6 @@ impl PtyRingBuffer {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 struct PtyState {
     buffer: PtyRingBuffer,
     last_activity: Instant,
@@ -136,7 +129,6 @@ struct PtyState {
     last_error: Option<String>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 struct PtySession {
     id: String,
     target_id: String,
@@ -145,7 +137,6 @@ struct PtySession {
     notify: Notify,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 impl PtySession {
     async fn summary(&self) -> PtySessionSummary {
         let st = self.state.lock().await;
@@ -165,7 +156,6 @@ impl PtySession {
 #[derive(Clone)]
 pub struct PtyManager {
     config: PtyConfig,
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     max_output_bytes: usize,
     sessions: Arc<RwLock<HashMap<String, Arc<PtySession>>>>,
 }
@@ -179,7 +169,6 @@ impl PtyManager {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     pub async fn open_session(
         &self,
         transport: &dyn TargetTransport,
@@ -277,7 +266,6 @@ impl PtyManager {
         Ok(summary)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     pub async fn write_session(
         &self,
         session_id: &str,
@@ -314,7 +302,6 @@ impl PtyManager {
         })
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     pub async fn read_session(
         &self,
         session_id: &str,
@@ -330,7 +317,6 @@ impl PtyManager {
             .await)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     async fn read_from_session(
         &self,
         session: &Arc<PtySession>,
@@ -382,7 +368,6 @@ impl PtyManager {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     pub async fn resize_session(&self, session_id: &str, cols: u16, rows: u16) -> Result<()> {
         let session = self.get_session(session_id).await?;
         let cols = cols.max(1);
@@ -410,7 +395,6 @@ impl PtyManager {
         Ok(())
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     pub async fn list_sessions(&self, target_filter: Option<&str>) -> Vec<PtySessionSummary> {
         let sessions: Vec<Arc<PtySession>> = self
             .sessions
@@ -471,7 +455,6 @@ impl PtyManager {
         })
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     pub async fn shutdown_all(&self) -> usize {
         let sessions: Vec<Arc<PtySession>> = self
             .sessions
@@ -491,7 +474,6 @@ impl PtyManager {
         count
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     async fn get_session(&self, session_id: &str) -> Result<Arc<PtySession>> {
         self.sessions
             .read()
@@ -502,7 +484,6 @@ impl PtyManager {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 fn resolve_pty_command(explicit: Option<Vec<String>>, target_shell: Option<&str>) -> Vec<String> {
     if let Some(cmd) = explicit.filter(|c| !c.is_empty()) {
         return cmd;
@@ -519,7 +500,6 @@ fn resolve_pty_command(explicit: Option<Vec<String>>, target_shell: Option<&str>
 }
 
 /// Strip ANSI escape sequences (CSI, OSC, simple ESC sequences) and normalize CRLF to LF.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();

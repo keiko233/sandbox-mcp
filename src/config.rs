@@ -672,7 +672,6 @@ impl Config {
         }
     }
 
-    #[expect(dead_code, reason = "wired by tool router commit")]
     pub fn is_fixed(&self) -> bool {
         self.mode == SandboxMode::Fixed
     }
@@ -681,12 +680,10 @@ impl Config {
         self.mode == SandboxMode::Dynamic
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by tool router commit"))]
     pub fn is_fixed_single(&self) -> bool {
         self.mode == SandboxMode::Fixed && self.topology == Some(FixedTopology::Single)
     }
 
-    #[expect(dead_code, reason = "wired by tool router commit")]
     pub fn is_fixed_multi(&self) -> bool {
         self.mode == SandboxMode::Fixed && self.topology == Some(FixedTopology::Multi)
     }
@@ -700,10 +697,6 @@ impl Config {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by backend/tool router commits")
-    )]
     pub fn single_target(&self) -> Option<&TargetSpec> {
         if self.is_fixed_single() {
             self.targets.first()
@@ -712,10 +705,6 @@ impl Config {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by backend/tool router commits")
-    )]
     pub fn resolve_target(&self, requested: Option<&str>) -> Result<&TargetSpec> {
         if self.is_fixed_single() {
             return self

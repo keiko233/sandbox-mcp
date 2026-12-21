@@ -8,7 +8,7 @@ mod tools;
 use axum::{
     Json, Router,
     extract::State,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     middleware,
     response::IntoResponse,
     routing::{get, post},
@@ -16,39 +16,150 @@ use axum::{
 use backend::{TargetTransport, docker::DockerBackend};
 use config::Config;
 use oauth::OAuthState;
+use pty::PtyManager;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService,
     session::local::{LocalSessionManager, SessionConfig},
 };
+use std::sync::Arc;
 use templates::TemplateRegistry;
 use tools::SandboxServer;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    cors::{Any, CorsLayer},
+    trace::TraceLayer,
+};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Clone)]
 struct HealthState {
+    config: Arc<Config>,
     transport: DockerBackend,
     templates_count: usize,
 }
 
 async fn healthz(State(state): State<HealthState>) -> impl IntoResponse {
-    match state.transport.ping().await {
-        Ok(pong) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "ok",
-                "docker": pong,
-                "templates": state.templates_count,
-            })),
-        ),
-        Err(e) => (
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "mode": state.config.mode_label(),
+            "backend": state.config.backend,
+            "targets": state.config.targets.len(),
+            "templates": state.templates_count,
+        })),
+    )
+}
+
+async fn readyz(State(state): State<HealthState>) -> impl IntoResponse {
+    let ping = state.transport.ping().await;
+    let Ok(pong) = ping else {
+        let err = ping.err().map(|e| e.to_string()).unwrap_or_default();
+        return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
-                "status": "degraded",
-                "docker_error": e.to_string(),
-                "templates": state.templates_count,
+                "status": "not_ready",
+                "mode": state.config.mode_label(),
+                "backend_error": err,
             })),
-        ),
+        );
+    };
+
+    if state.config.is_fixed() {
+        let mut target_statuses = Vec::with_capacity(state.config.targets.len());
+        let mut all_ok = true;
+        for target in &state.config.targets {
+            match state.transport.check_target(target).await {
+                Ok(health) => {
+                    if !health.reachable {
+                        all_ok = false;
+                    }
+                    target_statuses.push(serde_json::to_value(health).unwrap_or_default());
+                }
+                Err(e) => {
+                    all_ok = false;
+                    target_statuses.push(serde_json::json!({
+                        "id": target.id,
+                        "reachable": false,
+                        "detail": e.to_string(),
+                    }));
+                }
+            }
+        }
+        let status = if all_ok {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        return (
+            status,
+            Json(serde_json::json!({
+                "status": if all_ok { "ready" } else { "degraded" },
+                "mode": state.config.mode_label(),
+                "docker": pong,
+                "targets": target_statuses,
+            })),
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ready",
+            "mode": state.config.mode_label(),
+            "docker": pong,
+            "templates": state.templates_count,
+        })),
+    )
+}
+
+fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
+    if allowed_origins.iter().any(|o| o == "*") {
+        return CorsLayer::permissive();
+    }
+    if allowed_origins.is_empty() {
+        return CorsLayer::new();
+    }
+    let parsed: Vec<HeaderValue> = allowed_origins
+        .iter()
+        .filter_map(|o| match o.parse::<HeaderValue>() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!(origin = %o, error = %e, "ignoring invalid CORS origin");
+                None
+            }
+        })
+        .collect();
+    if parsed.is_empty() {
+        CorsLayer::new()
+    } else {
+        CorsLayer::new()
+            .allow_origin(parsed)
+            .allow_methods(Any)
+            .allow_headers(Any)
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
     }
 }
 
@@ -77,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = Config::load()?;
+    let cfg_arc = Arc::new(cfg.clone());
 
     if cfg.oauth_enabled && cfg.oauth_password.is_none() {
         tracing::warn!(
@@ -93,17 +205,21 @@ async fn main() -> anyhow::Result<()> {
     )?;
 
     let docker = DockerBackend::from_config(&cfg)?;
-    let pty_manager = pty::PtyManager::new(cfg.pty_config(), cfg.max_output_bytes);
-    let _pty_reaper = pty_manager.spawn_reaper();
+    let pty_manager = PtyManager::new(cfg.pty_config(), cfg.max_output_bytes);
+    let reaper_handle = pty_manager.spawn_reaper();
     let templates_count = templates.list().len();
 
+    let cfg_for_mcp = cfg_arc.clone();
     let docker_for_mcp = docker.clone();
     let templates_for_mcp = templates.clone();
+    let pty_for_mcp = pty_manager.clone();
     let mcp_service = StreamableHttpService::new(
         move || {
             Ok(SandboxServer::new(
+                cfg_for_mcp.clone(),
                 docker_for_mcp.clone(),
                 templates_for_mcp.clone(),
+                pty_for_mcp.clone(),
             ))
         },
         local_session_manager_without_sse_priming().into(),
@@ -112,6 +228,7 @@ async fn main() -> anyhow::Result<()> {
 
     let oauth_state = OAuthState::new(cfg.clone());
     let health_state = HealthState {
+        config: cfg_arc.clone(),
         transport: docker,
         templates_count,
     };
@@ -141,15 +258,16 @@ async fn main() -> anyhow::Result<()> {
         .route("/oauth/token", post(oauth::token_endpoint))
         .with_state(oauth_state);
 
-    let health_route = Router::new()
+    let health_routes = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .with_state(health_state);
 
     let app = Router::new()
-        .merge(health_route)
+        .merge(health_routes)
         .merge(oauth_routes)
         .merge(protected_mcp)
-        .layer(CorsLayer::permissive())
+        .layer(build_cors_layer(&cfg.cors_allowed_origins))
         .layer(TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(&cfg.bind).await?;
@@ -158,16 +276,21 @@ async fn main() -> anyhow::Result<()> {
         public_url = %cfg.public_url,
         mode = %cfg.mode_label(),
         backend = ?cfg.backend,
+        targets = cfg.targets.len(),
         oauth_enabled = cfg.oauth_enabled,
         docker_host = ?cfg.docker_host,
         docker_managed_only = cfg.docker_managed_only,
-        image_prefix = %cfg.sandbox_image_prefix,
-        image_tag = %cfg.sandbox_image_tag,
         templates = templates_count,
         "sandbox-mcp listening"
     );
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    reaper_handle.abort();
+    let closed_ptys = pty_manager.shutdown_all().await;
+    tracing::info!(closed_ptys, "sandbox-mcp shut down cleanly");
     Ok(())
 }
 
