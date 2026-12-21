@@ -8,19 +8,36 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 use crate::{
-    docker::{CreateContainerSpec, DockerService},
+    backend::{
+        CreateSandboxSpec, ExecRequest, LifecycleProvider, LineRange, LogsRequest, TargetTransport,
+        docker::DockerBackend,
+    },
+    config::TargetSpec,
     templates::TemplateRegistry,
 };
 
 #[derive(Clone)]
 pub struct SandboxServer {
-    docker: DockerService,
+    backend: DockerBackend,
     templates: TemplateRegistry,
 }
 
 impl SandboxServer {
-    pub fn new(docker: DockerService, templates: TemplateRegistry) -> Self {
-        Self { docker, templates }
+    pub fn new(backend: DockerBackend, templates: TemplateRegistry) -> Self {
+        Self { backend, templates }
+    }
+}
+
+fn adhoc_target(container: &str) -> TargetSpec {
+    TargetSpec {
+        id: container.to_string(),
+        container: container.to_string(),
+        description: None,
+        workdir: None,
+        default_user: None,
+        shell: None,
+        env: HashMap::new(),
+        backend: None,
     }
 }
 
@@ -189,7 +206,7 @@ impl SandboxServer {
     async fn list_templates(&self) -> CallToolResult {
         let mut items = Vec::new();
         for tpl in self.templates.list() {
-            let local_present = self.docker.image_exists(&tpl.image).await;
+            let local_present = self.backend.image_exists(&tpl.image).await;
             items.push(serde_json::json!({
                 "id": tpl.id,
                 "default": tpl.id == self.templates.default_id(),
@@ -209,7 +226,7 @@ impl SandboxServer {
         Parameters(params): Parameters<ListImagesParams>,
     ) -> CallToolResult {
         match self
-            .docker
+            .backend
             .list_images(params.filter_prefix.as_deref())
             .await
         {
@@ -222,7 +239,7 @@ impl SandboxServer {
         description = "Pull a Docker image (e.g. from GHCR or Docker Hub) onto the Docker daemon."
     )]
     async fn pull_image(&self, Parameters(params): Parameters<PullImageParams>) -> CallToolResult {
-        match self.docker.pull_image(&params.image).await {
+        match self.backend.pull_image(&params.image).await {
             Ok(msg) => CallToolResult::success(vec![ContentBlock::text(msg)]),
             Err(e) => text_err(e),
         }
@@ -234,8 +251,8 @@ impl SandboxServer {
         Parameters(params): Parameters<ListContainersParams>,
     ) -> CallToolResult {
         match self
-            .docker
-            .list_containers(params.all.unwrap_or(true), params.managed_only)
+            .backend
+            .list_sandboxes(params.all.unwrap_or(true), params.managed_only)
             .await
         {
             Ok(containers) => json_ok(&containers),
@@ -258,7 +275,7 @@ impl SandboxServer {
             Err(e) => return text_err(e),
         };
 
-        let spec = CreateContainerSpec {
+        let spec = CreateSandboxSpec {
             name: params.name,
             image: resolved.image,
             template_id: resolved.template_id,
@@ -276,7 +293,7 @@ impl SandboxServer {
             start: params.start.unwrap_or(true),
         };
 
-        match self.docker.create_container(spec).await {
+        match self.backend.create_sandbox(spec).await {
             Ok(res) => json_ok(&res),
             Err(e) => text_err(e),
         }
@@ -287,7 +304,7 @@ impl SandboxServer {
         &self,
         Parameters(params): Parameters<ContainerRefParams>,
     ) -> CallToolResult {
-        match self.docker.start_container(&params.container).await {
+        match self.backend.start_sandbox(&params.container).await {
             Ok(msg) => CallToolResult::success(vec![ContentBlock::text(msg)]),
             Err(e) => text_err(e),
         }
@@ -299,8 +316,8 @@ impl SandboxServer {
         Parameters(params): Parameters<StopContainerParams>,
     ) -> CallToolResult {
         match self
-            .docker
-            .stop_container(&params.container, params.timeout_secs)
+            .backend
+            .stop_sandbox(&params.container, params.timeout_secs)
             .await
         {
             Ok(msg) => CallToolResult::success(vec![ContentBlock::text(msg)]),
@@ -314,8 +331,8 @@ impl SandboxServer {
         Parameters(params): Parameters<StopContainerParams>,
     ) -> CallToolResult {
         match self
-            .docker
-            .restart_container(&params.container, params.timeout_secs)
+            .backend
+            .restart_sandbox(&params.container, params.timeout_secs)
             .await
         {
             Ok(msg) => CallToolResult::success(vec![ContentBlock::text(msg)]),
@@ -329,8 +346,8 @@ impl SandboxServer {
         Parameters(params): Parameters<RemoveContainerParams>,
     ) -> CallToolResult {
         match self
-            .docker
-            .remove_container(
+            .backend
+            .remove_sandbox(
                 &params.container,
                 params.force.unwrap_or(false),
                 params.remove_volumes.unwrap_or(false),
@@ -349,7 +366,7 @@ impl SandboxServer {
         &self,
         Parameters(params): Parameters<ContainerRefParams>,
     ) -> CallToolResult {
-        match self.docker.inspect_container(&params.container).await {
+        match self.backend.inspect_sandbox(&params.container).await {
             Ok(info) => json_ok(&info),
             Err(e) => text_err(e),
         }
@@ -361,14 +378,16 @@ impl SandboxServer {
         Parameters(params): Parameters<ContainerLogsParams>,
     ) -> CallToolResult {
         match self
-            .docker
-            .container_logs(
+            .backend
+            .sandbox_logs(
                 &params.container,
-                params.tail,
-                params.since,
-                params.stdout.unwrap_or(true),
-                params.stderr.unwrap_or(true),
-                params.timestamps.unwrap_or(false),
+                LogsRequest {
+                    tail: params.tail,
+                    since: params.since,
+                    stdout: params.stdout.unwrap_or(true),
+                    stderr: params.stderr.unwrap_or(true),
+                    timestamps: params.timestamps.unwrap_or(false),
+                },
             )
             .await
         {
@@ -396,15 +415,18 @@ impl SandboxServer {
             return text_err("either 'command' or 'argv' must be provided");
         };
 
+        let target = adhoc_target(&params.container);
         match self
-            .docker
+            .backend
             .exec_command(
-                &params.container,
-                cmd,
-                params.workdir,
-                params.env,
-                params.user,
-                params.timeout_secs,
+                &target,
+                ExecRequest {
+                    command: cmd,
+                    workdir: params.workdir,
+                    env: params.env,
+                    user: params.user,
+                    timeout_secs: params.timeout_secs,
+                },
             )
             .await
         {
@@ -427,13 +449,16 @@ impl SandboxServer {
         description = "Read a text file from inside a Docker container via the Docker archive API."
     )]
     async fn read_file(&self, Parameters(params): Parameters<ReadFileParams>) -> CallToolResult {
+        let target = adhoc_target(&params.container);
         match self
-            .docker
+            .backend
             .read_file(
-                &params.container,
+                &target,
                 &params.path,
-                params.start_line,
-                params.end_line,
+                LineRange {
+                    start_line: params.start_line,
+                    end_line: params.end_line,
+                },
             )
             .await
         {
@@ -446,12 +471,16 @@ impl SandboxServer {
         description = "Write or overwrite a file inside a Docker container via the Docker archive API (creating parent directories if needed)."
     )]
     async fn write_file(&self, Parameters(params): Parameters<WriteFileParams>) -> CallToolResult {
+        let target = adhoc_target(&params.container);
         match self
-            .docker
-            .write_file(&params.container, &params.path, &params.content)
+            .backend
+            .write_file(&target, &params.path, params.content.as_bytes())
             .await
         {
-            Ok(msg) => CallToolResult::success(vec![ContentBlock::text(msg)]),
+            Ok(report) => CallToolResult::success(vec![ContentBlock::text(format!(
+                "wrote {} bytes to {}:{}",
+                report.bytes_written, report.target, report.path
+            ))]),
             Err(e) => text_err(e),
         }
     }
@@ -459,7 +488,8 @@ impl SandboxServer {
     #[tool(description = "List entries in a directory inside a Docker container.")]
     async fn list_dir(&self, Parameters(params): Parameters<ListDirParams>) -> CallToolResult {
         let path = params.path.as_deref().unwrap_or(".");
-        match self.docker.list_dir(&params.container, path).await {
+        let target = adhoc_target(&params.container);
+        match self.backend.list_dir(&target, path).await {
             Ok(out) => CallToolResult::success(vec![ContentBlock::text(out)]),
             Err(e) => text_err(e),
         }

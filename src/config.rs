@@ -679,7 +679,6 @@ impl Config {
         self.mode == SandboxMode::Fixed
     }
 
-    #[expect(dead_code, reason = "wired by tool router commit")]
     pub fn is_dynamic(&self) -> bool {
         self.mode == SandboxMode::Dynamic
     }

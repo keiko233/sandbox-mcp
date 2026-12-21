@@ -1,5 +1,5 @@
+mod backend;
 mod config;
-mod docker;
 mod oauth;
 mod templates;
 mod tools;
@@ -12,8 +12,8 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
+use backend::{TargetTransport, docker::DockerBackend};
 use config::Config;
-use docker::DockerService;
 use oauth::OAuthState;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService,
@@ -26,12 +26,12 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Clone)]
 struct HealthState {
-    docker: DockerService,
+    transport: DockerBackend,
     templates_count: usize,
 }
 
 async fn healthz(State(state): State<HealthState>) -> impl IntoResponse {
-    match state.docker.ping().await {
+    match state.transport.ping().await {
         Ok(pong) => (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -91,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.sandbox_templates_file.as_deref(),
     )?;
 
-    let docker = DockerService::from_config(&cfg)?;
+    let docker = DockerBackend::from_config(&cfg)?;
     let templates_count = templates.list().len();
 
     let docker_for_mcp = docker.clone();
@@ -109,7 +109,7 @@ async fn main() -> anyhow::Result<()> {
 
     let oauth_state = OAuthState::new(cfg.clone());
     let health_state = HealthState {
-        docker,
+        transport: docker,
         templates_count,
     };
 
