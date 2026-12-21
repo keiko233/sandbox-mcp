@@ -4,11 +4,11 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxTemplate {
-    /// Unique template identifier (e.g. `debian-slim`, `debian-dev`)
+    /// Unique template identifier (e.g. `debian`, `ubuntu`, `alpine`)
     pub id: String,
     /// Human-readable description
     pub description: String,
-    /// Docker image reference (e.g. `ghcr.io/org/sandbox-mcp/debian-dev:latest`)
+    /// Container image reference (e.g. `debian:trixie-slim`)
     pub image: String,
     /// Default working directory inside containers created from this template
     #[serde(default = "default_workdir")]
@@ -16,7 +16,7 @@ pub struct SandboxTemplate {
     /// Default command used to keep the sandbox alive
     #[serde(default = "default_cmd")]
     pub default_cmd: Vec<String>,
-    /// Key preinstalled runtimes/tools
+    /// Key runtimes/tools expected in the template
     #[serde(default)]
     pub tools: Vec<String>,
 }
@@ -45,13 +45,11 @@ pub struct ResolvedTemplate {
 
 impl TemplateRegistry {
     pub fn load(
-        image_prefix: &str,
-        image_tag: &str,
         default_template: &str,
         default_workdir: &str,
         templates_file: Option<&Path>,
     ) -> Result<Self> {
-        let mut templates = builtin_templates(image_prefix, image_tag, default_workdir);
+        let mut templates = builtin_templates(default_workdir);
 
         if let Some(path) = templates_file {
             let raw = std::fs::read_to_string(path)
@@ -125,83 +123,40 @@ impl TemplateRegistry {
     }
 }
 
-fn image_ref(prefix: &str, name: &str, tag: &str) -> String {
-    let prefix = prefix.trim_end_matches('/');
-    let tag = if tag.is_empty() { "latest" } else { tag };
-    format!("{prefix}/{name}:{tag}")
-}
-
-fn builtin_templates(prefix: &str, tag: &str, default_workdir: &str) -> Vec<SandboxTemplate> {
+/// Starter templates backed by standard upstream OCI images.
+/// Users can override or extend these via `SANDBOX_TEMPLATES_FILE` or pass any custom `image`.
+fn builtin_templates(default_workdir: &str) -> Vec<SandboxTemplate> {
     let wd = default_workdir.to_string();
     vec![
         SandboxTemplate {
-            id: "debian-slim".into(),
-            description: "Minimal Debian Trixie Slim sandbox for lightweight shell & scripting tasks.".into(),
-            image: image_ref(prefix, "debian-slim", tag),
+            id: "debian".into(),
+            description: "Official Debian Trixie Slim base image.".into(),
+            image: "debian:trixie-slim".into(),
             default_workdir: wd.clone(),
             default_cmd: default_cmd(),
-            tools: vec!["bash", "coreutils", "curl", "git", "jq", "less", "procps"]
+            tools: vec!["bash", "apt", "coreutils"]
                 .into_iter()
                 .map(Into::into)
                 .collect(),
         },
         SandboxTemplate {
-            id: "debian-dev".into(),
-            description: "General-purpose Debian Trixie dev sandbox with Node.js 26, pnpm, Python 3, uv, and common CLI/build tools.".into(),
-            image: image_ref(prefix, "debian-dev", tag),
+            id: "ubuntu".into(),
+            description: "Official Ubuntu 24.04 LTS base image.".into(),
+            image: "ubuntu:24.04".into(),
             default_workdir: wd.clone(),
             default_cmd: default_cmd(),
-            tools: vec![
-                "bash",
-                "build-essential",
-                "curl",
-                "wget",
-                "git",
-                "jq",
-                "node",
-                "npm",
-                "pnpm",
-                "python3",
-                "uv",
-                "uvx",
-                "ripgrep",
-                "fd",
-                "tmux",
-                "openssh-client",
-            ]
-            .into_iter()
-            .map(Into::into)
-            .collect(),
-        },
-        SandboxTemplate {
-            id: "node-pnpm".into(),
-            description: "Node.js 26 LTS + pnpm sandbox based on Debian Trixie Slim.".into(),
-            image: image_ref(prefix, "node-pnpm", tag),
-            default_workdir: wd.clone(),
-            default_cmd: default_cmd(),
-            tools: vec!["node", "npm", "npx", "pnpm", "git", "curl", "jq", "ripgrep", "build-essential"]
+            tools: vec!["bash", "apt", "coreutils"]
                 .into_iter()
                 .map(Into::into)
                 .collect(),
         },
         SandboxTemplate {
-            id: "python-uv".into(),
-            description: "Python 3.15 + uv/uvx sandbox based on Debian Trixie Slim.".into(),
-            image: image_ref(prefix, "python-uv", tag),
-            default_workdir: wd.clone(),
-            default_cmd: default_cmd(),
-            tools: vec!["python3", "uv", "uvx", "git", "curl", "jq", "ripgrep", "build-essential"]
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-        },
-        SandboxTemplate {
-            id: "rust-dev".into(),
-            description: "Rust stable development sandbox based on Debian Trixie with cargo, rustfmt, clippy, and OpenSSL dev headers.".into(),
-            image: image_ref(prefix, "rust-dev", tag),
+            id: "alpine".into(),
+            description: "Official Alpine 3.21 minimal base image.".into(),
+            image: "alpine:3.21".into(),
             default_workdir: wd,
             default_cmd: default_cmd(),
-            tools: vec!["rustc", "cargo", "rustfmt", "clippy", "pkg-config", "libssl-dev", "git", "curl", "jq", "ripgrep"]
+            tools: vec!["sh", "apk", "busybox"]
                 .into_iter()
                 .map(Into::into)
                 .collect(),
@@ -215,26 +170,19 @@ mod tests {
 
     #[test]
     fn resolve_builtin_and_custom() {
-        let reg = TemplateRegistry::load(
-            "ghcr.io/example/sandbox-mcp",
-            "v1",
-            "debian-slim",
-            "/workspace",
-            None,
-        )
-        .unwrap();
+        let reg = TemplateRegistry::load("debian", "/workspace", None).unwrap();
 
         let r = reg.resolve(None, None).unwrap();
-        assert_eq!(r.image, "ghcr.io/example/sandbox-mcp/debian-slim:v1");
-        assert_eq!(r.template_id, "debian-slim");
+        assert_eq!(r.image, "debian:trixie-slim");
+        assert_eq!(r.template_id, "debian");
         assert_eq!(r.default_workdir.as_deref(), Some("/workspace"));
 
-        let r = reg.resolve(Some("debian-dev"), None).unwrap();
-        assert_eq!(r.image, "ghcr.io/example/sandbox-mcp/debian-dev:v1");
-        assert_eq!(r.template_id, "debian-dev");
+        let r = reg.resolve(Some("ubuntu"), None).unwrap();
+        assert_eq!(r.image, "ubuntu:24.04");
+        assert_eq!(r.template_id, "ubuntu");
 
-        let r = reg.resolve(None, Some("alpine:3.20")).unwrap();
-        assert_eq!(r.image, "alpine:3.20");
+        let r = reg.resolve(None, Some("archlinux:latest")).unwrap();
+        assert_eq!(r.image, "archlinux:latest");
         assert_eq!(r.template_id, "custom");
         assert!(r.default_workdir.is_none());
 

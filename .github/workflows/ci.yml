@@ -1,4 +1,4 @@
-name: CI & Publish Images to GHCR
+name: CI & Publish Image to GHCR
 
 on:
   push:
@@ -91,64 +91,3 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=server
           cache-to: type=gha,mode=max,scope=server
-
-  publish-sandboxes:
-    name: Build & Push sandbox (${{ matrix.variant }})
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        variant:
-          - debian-slim
-          - debian-dev
-          - node-pnpm
-          - python-uv
-          - rust-dev
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Compute lowercase GHCR image name
-        id: img
-        run: echo "name=${REGISTRY}/${GITHUB_REPOSITORY,,}/${{ matrix.variant }}" >> "$GITHUB_OUTPUT"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ steps.img.outputs.name }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=tag
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Build and push sandbox image
-        uses: docker/build-push-action@v7
-        with:
-          context: docker/sandboxes
-          file: docker/sandboxes/${{ matrix.variant }}.Dockerfile
-          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=sandbox-${{ matrix.variant }}
-          cache-to: type=gha,mode=max,scope=sandbox-${{ matrix.variant }}

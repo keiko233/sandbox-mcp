@@ -19,7 +19,7 @@ pub struct ListImagesParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PullImageParams {
-    /// Full OCI image reference (e.g. `debian:trixie-slim` or `ghcr.io/org/sandbox-mcp/debian-dev:latest`)
+    /// Full OCI image reference (e.g. `debian:trixie-slim`, `ubuntu:24.04`, or `alpine:3.21`)
     pub image: String,
 }
 
@@ -33,7 +33,7 @@ pub struct ListSandboxesParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateSandboxParams {
-    /// Sandbox template id (e.g. `debian-slim`, `debian-dev`, `node-pnpm`, `python-uv`, `rust-dev`)
+    /// Sandbox template id (e.g. `debian`, `ubuntu`, `alpine`)
     pub template: Option<String>,
     /// Custom image reference (overrides `template` if set)
     pub image: Option<String>,

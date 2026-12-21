@@ -59,7 +59,7 @@ default_rows = 32
 # Dynamic-mode defaults for newly created sandboxes. These are commented out in
 # this fixed-mode example; uncomment or override the ones needed when using
 # mode = "dynamic".
-# template = "debian-slim"
+# template = "debian"
 # workdir = "/workspace"
 # network = "bridge"
 # memory_mb = 2048

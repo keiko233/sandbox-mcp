@@ -5,13 +5,18 @@ FROM rust:trixie AS builder
 WORKDIR /build
 
 # Cache dependencies first
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && echo "fn main() {}" > src/main.rs
-RUN cargo build --release || true
+RUN cargo build --release --locked || cargo build --release
 
-# Build actual binary
+# Build actual binary (clear dummy stub binary/deps/fingerprint and refresh mtime)
 COPY src ./src
-RUN rm -rf target/release/deps/sandbox_mcp* && cargo build --release
+RUN rm -rf target/release/sandbox-mcp \
+           target/release/deps/sandbox_mcp* \
+           target/release/.fingerprint/sandbox-mcp* \
+    && touch src/main.rs \
+    && cargo build --release \
+    && test -s target/release/sandbox-mcp
 
 # ---- Runtime stage (zero Node.js / Python / Docker CLI required) ----
 FROM debian:trixie-slim AS runtime

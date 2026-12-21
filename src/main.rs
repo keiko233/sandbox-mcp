@@ -203,8 +203,6 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let templates = TemplateRegistry::load(
-        &cfg.sandbox_image_prefix,
-        &cfg.sandbox_image_tag,
         &cfg.sandbox_default_template,
         &cfg.sandbox_default_workdir,
         cfg.sandbox_templates_file.as_deref(),

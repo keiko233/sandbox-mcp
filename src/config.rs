@@ -140,8 +140,6 @@ struct FilePtyConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileSandboxDefaults {
-    image_prefix: Option<String>,
-    image_tag: Option<String>,
     templates_file: Option<PathBuf>,
     template: Option<String>,
     workdir: Option<String>,
@@ -263,24 +261,12 @@ pub struct Config {
     #[arg(long, env = "MCP_DOCKER_MANAGED_ONLY", default_value_t = true)]
     pub docker_managed_only: bool,
 
-    /// Image prefix used by built-in sandbox templates (e.g. ghcr.io/keiko233/sandbox-mcp)
-    #[arg(
-        long,
-        env = "SANDBOX_IMAGE_PREFIX",
-        default_value = "ghcr.io/keiko233/sandbox-mcp"
-    )]
-    pub sandbox_image_prefix: String,
-
-    /// Image tag used by built-in sandbox templates
-    #[arg(long, env = "SANDBOX_IMAGE_TAG", default_value = "latest")]
-    pub sandbox_image_tag: String,
-
     /// Optional path to a JSON file defining or overriding sandbox templates
     #[arg(long, env = "SANDBOX_TEMPLATES_FILE")]
     pub sandbox_templates_file: Option<PathBuf>,
 
     /// Default template id when `create_sandbox` is called without `template` or `image`
-    #[arg(long, env = "SANDBOX_DEFAULT_TEMPLATE", default_value = "debian-slim")]
+    #[arg(long, env = "SANDBOX_DEFAULT_TEMPLATE", default_value = "debian")]
     pub sandbox_default_template: String,
 
     /// Default working directory inside created sandbox containers
@@ -482,16 +468,6 @@ impl Config {
             file.pty.default_rows
         );
 
-        set_if_default!(
-            "sandbox_image_prefix",
-            self.sandbox_image_prefix,
-            file.sandbox_defaults.image_prefix
-        );
-        set_if_default!(
-            "sandbox_image_tag",
-            self.sandbox_image_tag,
-            file.sandbox_defaults.image_tag
-        );
         set_opt_if_default!(
             "sandbox_templates_file",
             self.sandbox_templates_file,
@@ -556,12 +532,6 @@ impl Config {
         self.target_user = normalize_opt(self.target_user);
         self.target_shell = normalize_opt(self.target_shell);
         self.sandbox_workspace_host_dir = normalize_opt(self.sandbox_workspace_host_dir);
-        self.sandbox_image_prefix = self
-            .sandbox_image_prefix
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        self.sandbox_image_tag = self.sandbox_image_tag.trim().to_string();
         self.public_url = self.public_url.trim().trim_end_matches('/').to_string();
         self.cors_allowed_origins = self
             .cors_allowed_origins
@@ -832,7 +802,6 @@ mod tests {
             "--bearer-token=   ",
             "--docker-host=",
             "--public-url=https://mcp.example.com/",
-            "--sandbox-image-prefix=ghcr.io/org/repo/",
         ])
         .normalized();
 
@@ -840,7 +809,6 @@ mod tests {
         assert_eq!(cfg.bearer_token, None);
         assert_eq!(cfg.docker_host, None);
         assert_eq!(cfg.public_url, "https://mcp.example.com");
-        assert_eq!(cfg.sandbox_image_prefix, "ghcr.io/org/repo");
         assert_eq!(cfg.mode, SandboxMode::Dynamic);
         assert!(cfg.validate().is_ok());
     }

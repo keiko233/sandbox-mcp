@@ -76,17 +76,15 @@ Uses [docker/proxy/haproxy-dynamic.cfg](docker/proxy/haproxy-dynamic.cfg) and se
 
 ## Built-in Sandbox Templates
 
-Images are built by GitHub CI (`linux/amd64` + `linux/arm64`) and pushed to `ghcr.io/keiko233/sandbox-mcp/<variant>:<tag>`:
+Starter templates use standard upstream OCI images (no custom sandbox images are built or pushed to GHCR):
 
-| Template ID | Description |
+| Template ID | Image |
 | --- | --- |
-| `debian-slim` | Minimal Debian Trixie Slim sandbox |
-| `debian-dev` | General-purpose Debian Trixie dev sandbox (`node` 26, `pnpm`, `python3`, `uv`, `build-essential`, `git`, `ripgrep`, `fd`, `tmux`) |
-| `node-pnpm` | Node.js 26 + pnpm sandbox |
-| `python-uv` | Python 3.15 + uv sandbox |
-| `rust-dev` | Rust stable development sandbox |
+| `debian` | `debian:trixie-slim` |
+| `ubuntu` | `ubuntu:24.04` |
+| `alpine` | `alpine:3.21` |
 
-Override via `SANDBOX_IMAGE_PREFIX` / `SANDBOX_IMAGE_TAG`, supply `SANDBOX_TEMPLATES_FILE`, or use any OCI image directly in `fixed` mode (`SANDBOX_DEV_IMAGE` or `docker-compose.yml`).
+Supply `SANDBOX_TEMPLATES_FILE` (JSON) to override or add custom templates, pass any `image` directly in `dynamic` mode, or set any OCI image via `SANDBOX_DEV_IMAGE` / [docker-compose.yml](docker-compose.yml) in `fixed` mode.
 
 ## HTTP Endpoints
 
