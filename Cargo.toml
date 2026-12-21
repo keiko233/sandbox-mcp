@@ -1,0 +1,55 @@
+[package]
+name = "sandbox-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight single-binary Rust MCP server for managing Docker sandbox containers with OAuth 2.1 (RFC 9728 / RFC 8414 / PKCE)"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+# Official MCP Rust SDK
+rmcp = { version = "3.16", default-features = false, features = [
+    "base64",
+    "macros",
+    "server",
+    "transport-streamable-http-server",
+] }
+
+# Docker Engine API client
+bollard = "0.22"
+tar = "0.4"
+bytes = "1"
+futures-util = "0.3"
+
+# Async runtime & HTTP
+tokio = { version = "1.55", features = ["full"] }
+axum = { version = "0.8", features = ["json", "query", "form"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["cors", "trace"] }
+
+# CLI, config, serialization, schema
+clap = { version = "4.6", features = ["derive", "env"] }
+dotenvy = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+schemars = "1.2"
+form_urlencoded = "1.2"
+
+# Crypto / OAuth 2.1 (PKCE S256, random tokens, constant-time compare)
+sha2 = "0.11"
+base64 = "0.23"
+rand = "0.10"
+subtle = "2.6"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Utilities
+anyhow = "1.0"
+uuid = { version = "1.29", features = ["v4", "serde"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

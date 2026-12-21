@@ -1,0 +1,38 @@
+services:
+  sandbox-mcp:
+    # Pre-built image pushed by GitHub CI to GHCR (configured in .env)
+    image: ${MCP_SERVER_IMAGE:-ghcr.io/keiko233/sandbox-mcp:latest}
+    container_name: sandbox-mcp
+    restart: unless-stopped
+    ports:
+      # Defaults to localhost only; set MCP_HOST_BIND=0.0.0.0 in .env for direct exposure
+      - "${MCP_HOST_BIND:-127.0.0.1}:${MCP_PORT:-8080}:8080"
+    env_file:
+      - .env
+    volumes:
+      # Mount Docker Engine socket so the Rust MCP server can manage sandbox containers
+      - ${DOCKER_SOCKET_PATH:-/var/run/docker.sock}:/var/run/docker.sock
+    security_opt:
+      - no-new-privileges:true
+    cpus: "${MCP_CPUS:-1.0}"
+    mem_limit: "${MCP_MEM_LIMIT:-512m}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  # Optional Cloudflare Tunnel sidecar for public HTTPS exposure.
+  # Enable via COMPOSE_PROFILES=tunnel in .env OR: docker compose --profile tunnel up -d
+  cloudflared:
+    image: ${CLOUDFLARE_TUNNEL_IMAGE:-cloudflare/cloudflared:latest}
+    container_name: sandbox-mcp-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    command: tunnel --no-autoupdate run
+    depends_on:
+      sandbox-mcp:
+        condition: service_healthy
