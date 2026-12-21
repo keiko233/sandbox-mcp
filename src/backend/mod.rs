@@ -96,7 +96,7 @@ pub struct LogsRequest {
     pub timestamps: bool,
 }
 
-#[expect(dead_code, reason = "wired by PTY manager commit")]
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 #[derive(Debug, Clone)]
 pub struct PtyOpenRequest {
     pub command: Vec<String>,
@@ -107,7 +107,7 @@ pub struct PtyOpenRequest {
     pub rows: u16,
 }
 
-#[expect(dead_code, reason = "wired by PTY manager commit")]
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 #[derive(Debug)]
 pub enum PtyEvent {
     Output(Vec<u8>),
@@ -115,14 +115,14 @@ pub enum PtyEvent {
     Error(String),
 }
 
-#[expect(dead_code, reason = "wired by PTY manager commit")]
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 pub trait PtyControl: Send + Sync {
     fn write<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<()>>;
     fn resize(&self, cols: u16, rows: u16) -> BoxFuture<'_, Result<()>>;
     fn close(&self) -> BoxFuture<'_, Result<()>>;
 }
 
-#[expect(dead_code, reason = "wired by PTY manager commit")]
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 pub struct PtyAttachment {
     pub control: Arc<dyn PtyControl>,
     pub output: mpsc::Receiver<PtyEvent>,
@@ -138,7 +138,7 @@ pub trait TargetTransport: Send + Sync {
         target: &'a TargetSpec,
         req: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecResult>>;
-    #[expect(dead_code, reason = "wired by PTY manager commit")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     fn open_pty<'a>(
         &'a self,
         target: &'a TargetSpec,

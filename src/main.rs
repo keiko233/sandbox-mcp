@@ -1,6 +1,7 @@
 mod backend;
 mod config;
 mod oauth;
+mod pty;
 mod templates;
 mod tools;
 
@@ -92,6 +93,8 @@ async fn main() -> anyhow::Result<()> {
     )?;
 
     let docker = DockerBackend::from_config(&cfg)?;
+    let pty_manager = pty::PtyManager::new(cfg.pty_config(), cfg.max_output_bytes);
+    let _pty_reaper = pty_manager.spawn_reaper();
     let templates_count = templates.list().len();
 
     let docker_for_mcp = docker.clone();

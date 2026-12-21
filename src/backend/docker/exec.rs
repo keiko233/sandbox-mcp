@@ -18,7 +18,7 @@ use crate::{
     config::TargetSpec,
 };
 
-#[expect(dead_code, reason = "wired by PTY manager commit")]
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
 struct DockerPtyControl {
     docker: bollard::Docker,
     exec_id: String,
@@ -169,7 +169,7 @@ impl DockerBackend {
         })
     }
 
-    #[expect(dead_code, reason = "wired by PTY manager commit")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by PTY tools commit"))]
     pub(super) async fn open_pty_in_target(
         &self,
         target: &TargetSpec,

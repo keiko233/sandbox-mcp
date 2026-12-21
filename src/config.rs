@@ -54,7 +54,6 @@ pub struct TargetSpec {
     pub backend: Option<BackendKind>,
 }
 
-#[expect(dead_code, reason = "wired by PTY manager commit")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PtyConfig {
@@ -663,7 +662,6 @@ impl Config {
         }
     }
 
-    #[expect(dead_code, reason = "wired by PTY manager commit")]
     pub fn pty_config(&self) -> PtyConfig {
         PtyConfig {
             max_sessions_per_target: self.pty_max_sessions_per_target,
