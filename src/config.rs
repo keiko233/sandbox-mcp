@@ -962,6 +962,15 @@ shell = "/bin/sh"
         assert!(ok_allow.auth_allowlist_only);
         assert_eq!(ok_allow.auth_allowlist_cidrs.len(), 2);
 
+        // Ensure repository config.example.toml stays valid against the strict schema.
+        let example_cfg = load_from_args(&["sandbox-mcp", "--config-file", "config.example.toml"])
+            .expect("config.example.toml should parse and validate");
+        assert!(example_cfg.is_fixed_single());
+        assert_eq!(
+            example_cfg.single_target().unwrap().container,
+            "sandbox-dev"
+        );
+
         // Fixed single with multiple targets
         let path = write_temp_toml(
             "single_too_many",
