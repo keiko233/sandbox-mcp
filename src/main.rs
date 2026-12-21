@@ -173,6 +173,49 @@ fn local_session_manager_without_sse_priming() -> LocalSessionManager {
     session_manager
 }
 
+fn authority_from_public_url(public_url: &str) -> Option<String> {
+    let trimmed = public_url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = rest
+        .split('/')
+        .next()?
+        .split('?')
+        .next()?
+        .split('#')
+        .next()?
+        .trim();
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority.to_string())
+    }
+}
+
+fn build_allowed_hosts(public_url: &str, extra_hosts: Option<&str>) -> Vec<String> {
+    let mut allowed = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ];
+    if let Some(auth) = authority_from_public_url(public_url)
+        && !allowed.iter().any(|h| h.eq_ignore_ascii_case(&auth))
+    {
+        allowed.push(auth);
+    }
+    if let Some(extra) = extra_hosts {
+        for item in extra.split(',') {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && !allowed.iter().any(|h| h.eq_ignore_ascii_case(trimmed)) {
+                allowed.push(trimmed.to_string());
+            }
+        }
+    }
+    allowed
+}
+
 fn streamable_http_config_without_sse_priming() -> StreamableHttpServerConfig {
     StreamableHttpServerConfig::default().with_sse_retry(None)
 }
@@ -227,7 +270,10 @@ async fn main() -> anyhow::Result<()> {
             ))
         },
         local_session_manager_without_sse_priming().into(),
-        streamable_http_config_without_sse_priming(),
+        streamable_http_config_without_sse_priming().with_allowed_hosts(build_allowed_hosts(
+            &cfg.public_url,
+            std::env::var("MCP_ALLOWED_HOSTS").ok().as_deref(),
+        )),
     );
 
     let oauth_state = OAuthState::new(cfg.clone());
@@ -448,5 +494,24 @@ mod tests {
         );
         assert_eq!(list_json["id"], 2);
         assert!(list_json["result"]["tools"].is_array());
+    }
+
+    #[test]
+    fn build_allowed_hosts_includes_defaults_public_url_and_extras() {
+        let hosts = build_allowed_hosts(
+            "https://mcp.example.com/mcp?foo=1",
+            Some("10.0.0.8:8081, sandbox-mcp:8080, MCP.EXAMPLE.COM, "),
+        );
+        assert_eq!(
+            hosts,
+            vec![
+                "localhost",
+                "127.0.0.1",
+                "::1",
+                "mcp.example.com",
+                "10.0.0.8:8081",
+                "sandbox-mcp:8080",
+            ]
+        );
     }
 }

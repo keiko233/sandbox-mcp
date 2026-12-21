@@ -49,6 +49,9 @@ services:
     # SYS_ADMIN is required only for mount/pivot_root inside PID 1's mount namespace.
     cap_add:
       - SYS_ADMIN
+    # On hosts whose Docker builtin seccomp blocks pivot_root (e.g. unprivileged LXC), uncomment:
+    # security_opt:
+    #   - seccomp:unconfined
     environment:
       ROOTFS_DIR: /rootfs
       SANDBOX_WORKDIR: ${SANDBOX_TARGET_WORKDIR:-/workspace}

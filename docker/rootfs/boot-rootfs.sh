@@ -68,8 +68,15 @@ if ! mount -t proc proc "${ROOTFS_DIR}/proc"; then
     die "failed to mount proc at '${ROOTFS_DIR}/proc'; CAP_SYS_ADMIN is required"
 fi
 
-if ! mount -t sysfs sysfs "${ROOTFS_DIR}/sys"; then
-    die "failed to mount sysfs at '${ROOTFS_DIR}/sys'; CAP_SYS_ADMIN is required"
+if ! mount -t sysfs sysfs "${ROOTFS_DIR}/sys" 2>/dev/null; then
+    # Unprivileged LXC masks /sys subpaths, so fresh sysfs fails with "Mount too revealing".
+    log "warning: fresh sysfs mount refused; falling back to recursive bind of /sys"
+    if ! mount --rbind /sys "${ROOTFS_DIR}/sys"; then
+        die "failed to mount sysfs or bind-mount /sys at '${ROOTFS_DIR}/sys'; CAP_SYS_ADMIN is required"
+    fi
+    if ! mount --make-rslave "${ROOTFS_DIR}/sys" 2>/dev/null; then
+        log "warning: could not mark '${ROOTFS_DIR}/sys' as a slave mount"
+    fi
 fi
 
 mount_dev() {
