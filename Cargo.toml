@@ -51,6 +51,5 @@ uuid = { version = "1.29", features = ["v4", "serde"] }
 
 [profile.release]
 opt-level = 3
-lto = true
-codegen-units = 1
+lto = "thin"
 strip = true

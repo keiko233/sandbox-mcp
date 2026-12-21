@@ -18,7 +18,8 @@ env:
 jobs:
   rust-check:
     name: Rust fmt / clippy / test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
@@ -29,6 +30,8 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "check"
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -37,24 +40,42 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run unit tests
-        run: cargo test
+        run: cargo test --locked
 
-  publish-server:
-    name: Build & Push sandbox-mcp server
-    runs-on: ubuntu-latest
-    needs: rust-check
+  build-server:
+    name: Build server (${{ matrix.platform }})
+    # Pin to ubuntu-24.04* (glibc 2.39) so binaries stay compatible with debian:trixie-slim (glibc 2.41).
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"platform":"linux/amd64","arch":"amd64","os":"ubuntu-24.04"}]' || '[{"platform":"linux/amd64","arch":"amd64","os":"ubuntu-24.04"},{"platform":"linux/arm64","arch":"arm64","os":"ubuntu-24.04-arm"}]') }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-${{ matrix.arch }}"
+
+      - name: Build release binary (native)
+        run: |
+          cargo build --release --locked
+          mkdir -p "dist/${{ matrix.arch }}"
+          cp target/release/sandbox-mcp "dist/${{ matrix.arch }}/sandbox-mcp"
+          ls -lh "dist/${{ matrix.arch }}/sandbox-mcp"
+          ldd "dist/${{ matrix.arch }}/sandbox-mcp"
 
       - name: Compute lowercase GHCR image name
         id: img
         run: echo "name=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -80,14 +101,126 @@ jobs:
             type=sha,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and push server image
+      - name: Build server image (PR smoke test)
+        if: github.event_name == 'pull_request'
         uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
-          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          target: runtime-prebuilt
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: sandbox-mcp:pr-test
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=server
-          cache-to: type=gha,mode=max,scope=server
+          cache-from: type=gha,scope=runtime-${{ matrix.arch }}
+
+      - name: Smoke test PR image
+        if: github.event_name == 'pull_request'
+        run: docker run --rm sandbox-mcp:pr-test --help
+
+      - name: Build and push server image by digest
+        if: github.event_name != 'pull_request'
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime-prebuilt
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=runtime-${{ matrix.arch }}
+          cache-to: type=gha,mode=min,scope=runtime-${{ matrix.arch }}
+          outputs: type=image,name=${{ steps.img.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          if [[ "$digest" != sha256:* ]]; then
+            echo "Unexpected image digest: '$digest'" >&2
+            exit 1
+          fi
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-manifest:
+    name: Publish multi-arch manifest
+    if: github.event_name != 'pull_request'
+    needs: [rust-check, build-server]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Compute lowercase GHCR image name
+        id: img
+        run: echo "name=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.img.outputs.name }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Create and push multi-arch manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE_NAME: ${{ steps.img.outputs.name }}
+          METADATA_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          shopt -s nullglob
+          digest_files=(*)
+          if [ "${#digest_files[@]}" -ne 2 ]; then
+            echo "Expected 2 digest files, got ${#digest_files[@]}: ${digest_files[*]}" >&2
+            exit 1
+          fi
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && args+=(-t "$tag")
+          done < <(jq -r '.tags[]' <<< "$METADATA_JSON")
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "No tags produced by metadata-action" >&2
+            exit 1
+          fi
+          for d in "${digest_files[@]}"; do
+            args+=("${IMAGE_NAME}@sha256:${d}")
+          done
+          docker buildx imagetools create "${args[@]}"
+
+      - name: Inspect published manifest
+        env:
+          METADATA_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          first_tag="$(jq -r '.tags[0]' <<< "$METADATA_JSON")"
+          docker buildx imagetools inspect "$first_tag"
