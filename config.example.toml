@@ -1,0 +1,78 @@
+# sandbox-mcp configuration example.
+#
+# Active configuration: fixed mode with a single pre-provisioned target.
+# The server connects through the fixed-mode HAProxy endpoint
+# (tcp://docker-proxy:2375), which only exposes the minimal Docker API subset
+# needed to inspect, exec in, and read/write files in `sandbox-dev`.
+mode = "fixed"
+topology = "single"
+backend = "docker"
+
+# Fixed + multi alternative:
+#   mode = "fixed"
+#   topology = "multi"
+#   backend = "docker"
+#   default_target = "dev"
+#   Add another [[targets]] table for each additional container and use
+#   default_target to select the target used when a tool omits its target id.
+#
+# Dynamic alternative:
+#   mode = "dynamic"
+#   backend = "docker"
+#   Configure [sandbox_defaults] below and use the dynamic-mode HAProxy config
+#   (tcp://docker-proxy:2375). topology is not required for dynamic mode, and
+#   [[targets]] is only used by fixed mode.
+
+[server]
+# Optional HTTP listener settings. Omit them to use the built-in defaults.
+# bind = "0.0.0.0:8080"
+# public_url = "https://mcp.example.com"
+# timeout_secs = 30
+# max_output_bytes = 65536
+# cors_allowed_origins = ["https://app.example.com"]
+
+[oauth]
+# OAuth 2.1 / static Bearer token / intranet IP allowlist settings.
+# Secrets (password, bearer_token) are best placed in `.env`.
+# enabled = true
+# allowlist_cidrs = ["127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128"]
+# allowlist_only = false        # true = allowlisted IPs bypass auth, all others get 403
+# trust_proxy_headers = false   # enable ONLY behind a trusted proxy that overwrites X-Forwarded-For / X-Real-IP
+
+[docker]
+# Use the least-privilege HAProxy endpoint; never mount the Docker socket
+# directly into the MCP server when this proxy can be used.
+host = "tcp://docker-proxy:2375"
+# Restrict mutating operations to containers labeled
+# `sandbox-mcp.managed=true` (where applicable).
+managed_only = true
+
+[pty]
+# Limits and defaults for interactive terminal sessions.
+max_sessions_per_target = 4
+idle_timeout_secs = 1800
+buffer_bytes = 262144
+default_cols = 120
+default_rows = 32
+
+[sandbox_defaults]
+# Dynamic-mode defaults for newly created sandboxes. These are commented out in
+# this fixed-mode example; uncomment or override the ones needed when using
+# mode = "dynamic".
+# template = "debian-slim"
+# workdir = "/workspace"
+# network = "bridge"
+# memory_mb = 2048
+# cpus = 2.0
+# pids_limit = 512
+# auto_remove = false
+
+[[targets]]
+# Fixed-mode target selected by this single-target configuration.
+id = "dev"
+container = "sandbox-dev"
+description = "Primary development sandbox"
+workdir = "/workspace"
+default_user = "root"
+# Leave empty to use the target's default shell.
+shell = ""

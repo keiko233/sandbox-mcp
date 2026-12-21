@@ -1,17 +1,94 @@
+# Default deployment: fixed-single mode with:
+#   - Least-privilege HAProxy Docker socket proxy (blocks create/delete/start/stop/images)
+#   - Persistent rootfs volume sandbox (`sandbox-dev-init` + `sandbox-dev` via pivot_root)
+#   - Network isolation: `ctrl-net` (internal) is unreachable from `sandbox-net`
+#
+# For dynamic container lifecycle mode, see docker-compose.dynamic.yml.
+
 services:
+  docker-proxy:
+    image: ${HAPROXY_IMAGE:-haproxy:alpine}
+    container_name: sandbox-mcp-docker-proxy
+    restart: unless-stopped
+    user: "0:0"
+    volumes:
+      - ${DOCKER_SOCKET_PATH:-/var/run/docker.sock}:/var/run/docker.sock:ro
+      - ./docker/proxy/haproxy-fixed.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - ctrl-net
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cpus: "0.25"
+    mem_limit: "64m"
+
+  sandbox-dev-init:
+    image: ${SANDBOX_DEV_IMAGE:-ghcr.io/keiko233/sandbox-mcp/debian-dev:latest}
+    container_name: sandbox-dev-init
+    restart: "no"
+    environment:
+      ROOTFS_DIR: /rootfs
+      WORKDIR: ${SANDBOX_TARGET_WORKDIR:-/workspace}
+      SANDBOX_TEMPLATE_IMAGE: ${SANDBOX_DEV_IMAGE:-ghcr.io/keiko233/sandbox-mcp/debian-dev:latest}
+    volumes:
+      - sandbox-dev-rootfs:/rootfs
+      - ./docker/rootfs/init-rootfs.sh:/usr/local/sbin/init-rootfs.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/sbin/init-rootfs.sh"]
+    network_mode: "none"
+
+  sandbox-dev:
+    image: ${SANDBOX_DEV_IMAGE:-ghcr.io/keiko233/sandbox-mcp/debian-dev:latest}
+    container_name: sandbox-dev
+    hostname: sandbox-dev
+    restart: unless-stopped
+    depends_on:
+      sandbox-dev-init:
+        condition: service_completed_successfully
+    # SYS_ADMIN is required only for mount/pivot_root inside PID 1's mount namespace.
+    cap_add:
+      - SYS_ADMIN
+    environment:
+      ROOTFS_DIR: /rootfs
+      SANDBOX_WORKDIR: ${SANDBOX_TARGET_WORKDIR:-/workspace}
+    volumes:
+      - sandbox-dev-rootfs:/rootfs
+      - ./docker/rootfs/boot-rootfs.sh:/usr/local/sbin/boot-rootfs.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/sbin/boot-rootfs.sh"]
+    command: ["sleep", "infinity"]
+    networks:
+      - sandbox-net
+    cpus: "${SANDBOX_DEFAULT_CPUS:-2.0}"
+    mem_limit: "${SANDBOX_DEFAULT_MEM_LIMIT:-2g}"
+    pids_limit: ${SANDBOX_DEFAULT_PIDS_LIMIT:-512}
+
   sandbox-mcp:
-    # Pre-built image pushed by GitHub CI to GHCR (configured in .env)
     image: ${MCP_SERVER_IMAGE:-ghcr.io/keiko233/sandbox-mcp:latest}
     container_name: sandbox-mcp
     restart: unless-stopped
+    depends_on:
+      - docker-proxy
+      - sandbox-dev
     ports:
-      # Defaults to localhost only; set MCP_HOST_BIND=0.0.0.0 in .env for direct exposure
+      # Defaults to localhost only; set MCP_HOST_BIND=0.0.0.0 in .env for direct intranet exposure
       - "${MCP_HOST_BIND:-127.0.0.1}:${MCP_PORT:-8080}:8080"
     env_file:
       - .env
-    volumes:
-      # Mount Docker Engine socket so the Rust MCP server can manage sandbox containers
-      - ${DOCKER_SOCKET_PATH:-/var/run/docker.sock}:/var/run/docker.sock
+    environment:
+      SANDBOX_MODE: ${SANDBOX_MODE:-fixed}
+      SANDBOX_TOPOLOGY: ${SANDBOX_TOPOLOGY:-single}
+      SANDBOX_BACKEND: ${SANDBOX_BACKEND:-docker}
+      SANDBOX_TARGET_ID: ${SANDBOX_TARGET_ID:-dev}
+      SANDBOX_TARGET_CONTAINER: ${SANDBOX_TARGET_CONTAINER:-sandbox-dev}
+      SANDBOX_TARGET_WORKDIR: ${SANDBOX_TARGET_WORKDIR:-/workspace}
+      MCP_DOCKER_HOST: ${MCP_DOCKER_HOST:-tcp://docker-proxy:2375}
+    # For fixed-multi or custom TOML settings, copy config.example.toml -> config.toml and uncomment:
+    # volumes:
+    #   - ./config.toml:/etc/sandbox-mcp/config.toml:ro
+    networks:
+      - ctrl-net
+      - edge-net
     security_opt:
       - no-new-privileges:true
     cpus: "${MCP_CPUS:-1.0}"
@@ -33,6 +110,20 @@ services:
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
     command: tunnel --no-autoupdate run
+    networks:
+      - edge-net
     depends_on:
       sandbox-mcp:
         condition: service_healthy
+
+networks:
+  # Internal control plane network: unreachable from sandbox containers.
+  ctrl-net:
+    internal: true
+  # Ingress / egress network for sandbox-mcp (ports / optional cloudflared).
+  edge-net:
+  # Network for sandbox containers (isolated from docker-proxy and sandbox-mcp).
+  sandbox-net:
+
+volumes:
+  sandbox-dev-rootfs:

@@ -1,0 +1,69 @@
+# Dynamic lifecycle deployment (create/start/stop/remove sandboxes via MCP).
+# Run with: docker compose -f docker-compose.dynamic.yml up -d
+
+services:
+  docker-proxy:
+    image: ${HAPROXY_IMAGE:-haproxy:alpine}
+    container_name: sandbox-mcp-docker-proxy
+    restart: unless-stopped
+    user: "0:0"
+    volumes:
+      - ${DOCKER_SOCKET_PATH:-/var/run/docker.sock}:/var/run/docker.sock:ro
+      - ./docker/proxy/haproxy-dynamic.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - ctrl-net
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cpus: "0.25"
+    mem_limit: "64m"
+
+  sandbox-mcp:
+    image: ${MCP_SERVER_IMAGE:-ghcr.io/keiko233/sandbox-mcp:latest}
+    container_name: sandbox-mcp
+    restart: unless-stopped
+    depends_on:
+      - docker-proxy
+    ports:
+      - "${MCP_HOST_BIND:-127.0.0.1}:${MCP_PORT:-8080}:8080"
+    env_file:
+      - .env
+    environment:
+      SANDBOX_MODE: dynamic
+      SANDBOX_BACKEND: docker
+      MCP_DOCKER_HOST: ${MCP_DOCKER_HOST:-tcp://docker-proxy:2375}
+      MCP_DOCKER_MANAGED_ONLY: ${MCP_DOCKER_MANAGED_ONLY:-true}
+    networks:
+      - ctrl-net
+      - edge-net
+    security_opt:
+      - no-new-privileges:true
+    cpus: "${MCP_CPUS:-1.0}"
+    mem_limit: "${MCP_MEM_LIMIT:-512m}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  cloudflared:
+    image: ${CLOUDFLARE_TUNNEL_IMAGE:-cloudflare/cloudflared:latest}
+    container_name: sandbox-mcp-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    command: tunnel --no-autoupdate run
+    networks:
+      - edge-net
+    depends_on:
+      sandbox-mcp:
+        condition: service_healthy
+
+networks:
+  ctrl-net:
+    internal: true
+  edge-net:
