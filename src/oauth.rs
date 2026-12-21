@@ -1,6 +1,6 @@
 use axum::{
     Form, Json,
-    extract::{Query, Request, State},
+    extract::{ConnectInfo, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
@@ -12,17 +12,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 
-use crate::config::Config;
+use crate::{config::Config, ip_allowlist::IpAllowlist};
 
 #[derive(Clone)]
 pub struct OAuthState {
     pub config: Config,
+    pub allowlist: Arc<IpAllowlist>,
     pub inner: Arc<RwLock<OAuthStore>>,
 }
 
@@ -65,8 +67,10 @@ struct TokenRecord {
 
 impl OAuthState {
     pub fn new(config: Config) -> Self {
+        let allowlist = IpAllowlist::parse(&config.auth_allowlist_cidrs).unwrap_or_default();
         Self {
             config,
+            allowlist: Arc::new(allowlist),
             inner: Arc::new(RwLock::new(OAuthStore::default())),
         }
     }
@@ -517,13 +521,35 @@ pub async fn token_endpoint(
     }
 }
 
-/// Auth middleware protecting `/mcp` with both OAuth 2.1 tokens and optional static Bearer token.
+/// Auth middleware protecting `/mcp` with optional IP/CIDR allowlist no-auth mode,
+/// OAuth 2.1 tokens, and optional static Bearer token.
 pub async fn auth_middleware(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     request: Request,
     next: Next,
 ) -> Response {
+    let client_ip = extract_client_ip(&headers, &request, state.config.trust_proxy_headers);
+    let in_allowlist = client_ip.is_some_and(|ip| state.allowlist.contains(ip));
+
+    if state.config.auth_allowlist_only {
+        if in_allowlist {
+            return next.run(request).await;
+        }
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "forbidden",
+                "message": "Client IP is not in the configured allowlist"
+            })),
+        )
+            .into_response();
+    }
+
+    if !state.allowlist.is_empty() && in_allowlist {
+        return next.run(request).await;
+    }
+
     if !state.config.oauth_enabled && state.config.bearer_token.is_none() {
         return next.run(request).await;
     }
@@ -568,6 +594,35 @@ pub async fn auth_middleware(
         .into_response()
 }
 
+fn extract_client_ip(
+    headers: &HeaderMap,
+    request: &Request,
+    trust_proxy_headers: bool,
+) -> Option<IpAddr> {
+    if trust_proxy_headers {
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return Some(ip);
+        }
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return Some(ip);
+        }
+    }
+
+    request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+}
+
 fn html_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -575,4 +630,149 @@ fn html_escape(input: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#x27;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, body::Body, middleware, routing::get};
+    use tower::ServiceExt;
+
+    fn base_cfg() -> Config {
+        Config {
+            config_file: None,
+            mode: crate::config::SandboxMode::Dynamic,
+            topology: None,
+            backend: crate::config::BackendKind::Docker,
+            default_target: None,
+            target_container: None,
+            target_id: None,
+            target_description: None,
+            target_workdir: None,
+            target_user: None,
+            target_shell: None,
+            bind: "127.0.0.1:8080".into(),
+            public_url: "http://localhost:8080".into(),
+            timeout_secs: 30,
+            max_output_bytes: 65_536,
+            cors_allowed_origins: vec![],
+            oauth_enabled: true,
+            oauth_password: None,
+            bearer_token: Some("secret-token".into()),
+            auth_allowlist_cidrs: vec!["10.0.0.0/8".into(), "192.168.1.10".into()],
+            auth_allowlist_only: false,
+            trust_proxy_headers: false,
+            access_token_ttl_secs: 3600,
+            refresh_token_ttl_secs: 3600,
+            docker_host: None,
+            docker_managed_only: true,
+            sandbox_image_prefix: "ghcr.io/example/sandbox-mcp".into(),
+            sandbox_image_tag: "latest".into(),
+            sandbox_templates_file: None,
+            sandbox_default_template: "debian-slim".into(),
+            sandbox_default_workdir: "/workspace".into(),
+            sandbox_default_network: "bridge".into(),
+            sandbox_default_memory_mb: 2048,
+            sandbox_default_cpus: 2.0,
+            sandbox_default_pids_limit: 512,
+            sandbox_default_auto_remove: false,
+            sandbox_workspace_host_dir: None,
+            pty_max_sessions_per_target: 4,
+            pty_idle_timeout_secs: 1800,
+            pty_buffer_bytes: 262_144,
+            pty_default_cols: 120,
+            pty_default_rows: 32,
+            targets: vec![],
+        }
+    }
+
+    fn test_app(cfg: Config) -> Router {
+        let state = OAuthState::new(cfg);
+        Router::new()
+            .route("/mcp", get(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(state, auth_middleware))
+    }
+
+    fn req_from(ip: &str, bearer: Option<&str>, xff: Option<&str>) -> Request {
+        let addr: SocketAddr = format!("{ip}:54321").parse().unwrap();
+        let mut b = Request::builder().uri("/mcp");
+        if let Some(tok) = bearer {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        if let Some(h) = xff {
+            b = b.header("x-forwarded-for", h);
+        }
+        let mut req = b.body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnectInfo(addr));
+        req
+    }
+
+    #[tokio::test]
+    async fn allowlist_hybrid_allows_intranet_and_requires_auth_outside() {
+        let app = test_app(base_cfg());
+
+        // Allowlisted intranet IP bypasses auth
+        let r = app
+            .clone()
+            .oneshot(req_from("10.1.2.3", None, None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // External IP without token -> 401
+        let r = app
+            .clone()
+            .oneshot(req_from("8.8.8.8", None, Some("10.0.0.1")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // External IP with valid Bearer -> 200
+        let r = app
+            .oneshot(req_from("8.8.8.8", Some("secret-token"), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn allowlist_only_rejects_external_even_with_token() {
+        let mut cfg = base_cfg();
+        cfg.auth_allowlist_only = true;
+        let app = test_app(cfg);
+
+        let r = app
+            .clone()
+            .oneshot(req_from("192.168.1.10", None, None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .oneshot(req_from("8.8.8.8", Some("secret-token"), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn trusts_proxy_header_only_when_enabled() {
+        let mut cfg = base_cfg();
+        cfg.auth_allowlist_only = true;
+        cfg.trust_proxy_headers = true;
+        let app = test_app(cfg);
+
+        let r = app
+            .clone()
+            .oneshot(req_from("172.18.0.5", None, Some("10.2.3.4, 172.18.0.5")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .oneshot(req_from("172.18.0.5", None, Some("203.0.113.9")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
 }

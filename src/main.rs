@@ -1,5 +1,6 @@
 mod backend;
 mod config;
+mod ip_allowlist;
 mod oauth;
 mod pty;
 mod templates;
@@ -21,7 +22,7 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService,
     session::local::{LocalSessionManager, SessionConfig},
 };
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 use templates::TemplateRegistry;
 use tools::SandboxServer;
 use tower_http::{
@@ -190,9 +191,14 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Config::load()?;
     let cfg_arc = Arc::new(cfg.clone());
 
-    if cfg.oauth_enabled && cfg.oauth_password.is_none() {
+    if cfg.oauth_enabled && cfg.oauth_password.is_none() && !cfg.auth_allowlist_only {
         tracing::warn!(
             "MCP_OAUTH_ENABLED=true but MCP_OAUTH_PASSWORD is not set — /oauth/authorize will approve requests without a password!"
+        );
+    }
+    if cfg.auth_allowlist_only && cfg.trust_proxy_headers {
+        tracing::warn!(
+            "MCP_TRUST_PROXY_HEADERS=true with MCP_AUTH_ALLOWLIST_ONLY=true — ensure your reverse proxy overwrites X-Forwarded-For / X-Real-IP"
         );
     }
 
@@ -278,15 +284,21 @@ async fn main() -> anyhow::Result<()> {
         backend = ?cfg.backend,
         targets = cfg.targets.len(),
         oauth_enabled = cfg.oauth_enabled,
+        allowlist_entries = cfg.auth_allowlist_cidrs.len(),
+        allowlist_only = cfg.auth_allowlist_only,
+        trust_proxy_headers = cfg.trust_proxy_headers,
         docker_host = ?cfg.docker_host,
         docker_managed_only = cfg.docker_managed_only,
         templates = templates_count,
         "sandbox-mcp listening"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     reaper_handle.abort();
     let closed_ptys = pty_manager.shutdown_all().await;

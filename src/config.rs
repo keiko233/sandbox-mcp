@@ -115,6 +115,9 @@ struct FileOAuthConfig {
     bearer_token: Option<String>,
     access_token_ttl_secs: Option<u64>,
     refresh_token_ttl_secs: Option<u64>,
+    allowlist_cidrs: Option<Vec<String>>,
+    allowlist_only: Option<bool>,
+    trust_proxy_headers: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -231,6 +234,18 @@ pub struct Config {
     /// Optional static Bearer token (works alongside OAuth for CLI/automated clients)
     #[arg(long, env = "MCP_BEARER_TOKEN")]
     pub bearer_token: Option<String>,
+
+    /// IP/CIDR allowlist allowed to access `/mcp` without authentication (for intranet use)
+    #[arg(long, env = "MCP_AUTH_ALLOWLIST_CIDRS", value_delimiter = ',')]
+    pub auth_allowlist_cidrs: Vec<String>,
+
+    /// Enforce strict allowlist-only mode: allowlisted IPs bypass auth, all other IPs get 403
+    #[arg(long, env = "MCP_AUTH_ALLOWLIST_ONLY", default_value_t = false)]
+    pub auth_allowlist_only: bool,
+
+    /// Trust `X-Forwarded-For` / `X-Real-IP` when evaluating the IP allowlist (only behind a trusted reverse proxy)
+    #[arg(long, env = "MCP_TRUST_PROXY_HEADERS", default_value_t = false)]
+    pub trust_proxy_headers: bool,
 
     /// Access token TTL in seconds
     #[arg(long, env = "MCP_ACCESS_TOKEN_TTL_SECS", default_value_t = 3600)]
@@ -418,6 +433,21 @@ impl Config {
             self.refresh_token_ttl_secs,
             file.oauth.refresh_token_ttl_secs
         );
+        set_if_default!(
+            "auth_allowlist_cidrs",
+            self.auth_allowlist_cidrs,
+            file.oauth.allowlist_cidrs
+        );
+        set_if_default!(
+            "auth_allowlist_only",
+            self.auth_allowlist_only,
+            file.oauth.allowlist_only
+        );
+        set_if_default!(
+            "trust_proxy_headers",
+            self.trust_proxy_headers,
+            file.oauth.trust_proxy_headers
+        );
 
         set_opt_if_default!("docker_host", self.docker_host, file.docker.host);
         set_if_default!(
@@ -539,6 +569,12 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        self.auth_allowlist_cidrs = self
+            .auth_allowlist_cidrs
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         if let Some(p) = &self.sandbox_templates_file
             && p.as_os_str().is_empty()
         {
@@ -598,6 +634,14 @@ impl Config {
         }
         if self.pty_default_cols == 0 || self.pty_default_rows == 0 {
             return Err(anyhow!("pty default dimensions (cols/rows) must be >= 1"));
+        }
+
+        // Eagerly validate allowlist CIDR entries and strict allowlist-only mode.
+        let allowlist = crate::ip_allowlist::IpAllowlist::parse(&self.auth_allowlist_cidrs)?;
+        if self.auth_allowlist_only && allowlist.is_empty() {
+            return Err(anyhow!(
+                "MCP_AUTH_ALLOWLIST_ONLY=true requires at least one entry in MCP_AUTH_ALLOWLIST_CIDRS / oauth.allowlist_cidrs"
+            ));
         }
 
         match self.mode {
@@ -904,6 +948,19 @@ shell = "/bin/sh"
 
         // Reserved k8s backend
         assert!(load_from_args(&["sandbox-mcp", "--backend", "k8s"]).is_err());
+
+        // Allowlist-only without CIDRs or with malformed CIDR
+        assert!(load_from_args(&["sandbox-mcp", "--auth-allowlist-only"]).is_err());
+        assert!(load_from_args(&["sandbox-mcp", "--auth-allowlist-cidrs", "10.0.0.0/99"]).is_err());
+        let ok_allow = load_from_args(&[
+            "sandbox-mcp",
+            "--auth-allowlist-cidrs",
+            "127.0.0.1/32,10.0.0.0/8",
+            "--auth-allowlist-only",
+        ])
+        .unwrap();
+        assert!(ok_allow.auth_allowlist_only);
+        assert_eq!(ok_allow.auth_allowlist_cidrs.len(), 2);
 
         // Fixed single with multiple targets
         let path = write_temp_toml(
