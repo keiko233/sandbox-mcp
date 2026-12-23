@@ -126,7 +126,39 @@ pub(super) fn tool_def<T: JsonSchema>(name: &'static str, description: &'static 
     obj.remove("$schema");
     obj.entry("type".to_string())
         .or_insert_with(|| serde_json::Value::String("object".into()));
+    obj.values_mut().for_each(simplify_schema);
     Tool::new(name, description, Arc::new(obj))
+}
+
+/// Gemini accepts only an OpenAPI-like subset of JSON Schema: `type` must be a
+/// single string and the `uint*` formats are unknown. Optional parameters are
+/// already expressed by their absence from `required`.
+fn simplify_schema(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Array(types)) = map.get("type") {
+                let mut non_null = types.iter().filter(|t| *t != "null");
+                if let (Some(only), None) = (non_null.next(), non_null.next()) {
+                    let only = only.clone();
+                    map.insert("type".into(), only);
+                }
+            }
+            if let Some(Value::Array(variants)) = map.get_mut("enum") {
+                variants.retain(|v| !v.is_null());
+            }
+            if map
+                .get("format")
+                .and_then(Value::as_str)
+                .is_some_and(|f| f.starts_with("uint"))
+            {
+                map.remove("format");
+            }
+            map.values_mut().for_each(simplify_schema);
+        }
+        Value::Array(items) => items.iter_mut().for_each(simplify_schema),
+        _ => {}
+    }
 }
 
 pub(super) fn parse_args<T: DeserializeOwned>(
@@ -289,6 +321,7 @@ mod tests {
             trust_proxy_headers: false,
             access_token_ttl_secs: 3600,
             refresh_token_ttl_secs: 3600,
+            oauth_state_file: None,
             docker_host: None,
             docker_managed_only: true,
             sandbox_templates_file: None,
@@ -340,6 +373,29 @@ mod tests {
             .get("properties")
             .and_then(|v| v.as_object())
             .is_some_and(|m| m.contains_key(prop))
+    }
+
+    #[test]
+    fn tool_schemas_avoid_constructs_gemini_rejects() {
+        for (mode, topology) in [
+            (SandboxMode::Dynamic, None),
+            (SandboxMode::Fixed, Some(FixedTopology::Single)),
+            (SandboxMode::Fixed, Some(FixedTopology::Multi)),
+        ] {
+            for tool in build_tool_list(&make_config(mode, topology)) {
+                let schema = serde_json::to_string(&tool.input_schema).unwrap();
+                for banned in [
+                    r#""type":["#,
+                    r#""format":"uint"#,
+                    "anyOf",
+                    "oneOf",
+                    "$ref",
+                    "null",
+                ] {
+                    assert!(!schema.contains(banned), "{}: {schema}", tool.name);
+                }
+            }
+        }
     }
 
     #[test]

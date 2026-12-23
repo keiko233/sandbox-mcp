@@ -40,6 +40,7 @@ backend = "docker"
 # OAuth 2.1 / static Bearer token / intranet IP allowlist settings.
 # Secrets (password, bearer_token) are best placed in `.env`.
 # enabled = true
+# state_file = "/var/lib/sandbox-mcp/oauth-state.json"  # keeps logins across restarts
 # allowlist_cidrs = ["127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128"]
 # allowlist_only = false        # true = allowlisted IPs bypass auth, all others get 403
 # trust_proxy_headers = false   # enable ONLY behind a trusted proxy that overwrites X-Forwarded-For / X-Real-IP

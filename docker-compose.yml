@@ -86,9 +86,11 @@ services:
       SANDBOX_TARGET_CONTAINER: ${SANDBOX_TARGET_CONTAINER:-sandbox-dev}
       SANDBOX_TARGET_WORKDIR: ${SANDBOX_TARGET_WORKDIR:-/workspace}
       MCP_DOCKER_HOST: ${MCP_DOCKER_HOST:-tcp://docker-proxy:2375}
-    # For fixed-multi or custom TOML settings, copy config.example.toml -> config.toml and uncomment:
-    # volumes:
-    #   - ./config.toml:/etc/sandbox-mcp/config.toml:ro
+    volumes:
+      # OAuth clients and tokens; without this, every redeploy forces a new login.
+      - sandbox-mcp-data:/var/lib/sandbox-mcp
+      # For fixed-multi or custom TOML settings, copy config.example.toml -> config.toml and uncomment:
+      # - ./config.toml:/etc/sandbox-mcp/config.toml:ro
     networks:
       - ctrl-net
       - edge-net
@@ -130,3 +132,4 @@ networks:
 
 volumes:
   sandbox-dev-rootfs:
+  sandbox-mcp-data:

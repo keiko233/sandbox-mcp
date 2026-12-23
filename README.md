@@ -67,6 +67,7 @@ Uses [docker/proxy/haproxy-dynamic.cfg](docker/proxy/haproxy-dynamic.cfg) and se
 ## Authentication & Intranet IP/CIDR Allowlist
 
 - **OAuth 2.1**: enabled by default (`MCP_OAUTH_ENABLED=true`). Set a strong `MCP_OAUTH_PASSWORD` for public deployments.
+- **Persistent logins**: registered clients and hashed tokens are saved to `MCP_OAUTH_STATE_FILE` (set by the Docker image; mount `/var/lib/sandbox-mcp` as a volume). Changing `MCP_OAUTH_PASSWORD` revokes all issued tokens.
 - **Static Bearer Token**: optional `MCP_BEARER_TOKEN` for CLI/scripted clients.
 - **IP/CIDR Allowlist (no-auth intranet mode)**:
   - Set `MCP_AUTH_ALLOWLIST_CIDRS` (or `oauth.allowlist_cidrs` in TOML), e.g. `127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128`.

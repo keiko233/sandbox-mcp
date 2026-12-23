@@ -8,10 +8,10 @@ mod tools;
 
 use axum::{
     Json, Router,
-    extract::State,
-    http::{HeaderValue, StatusCode},
-    middleware,
-    response::IntoResponse,
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use backend::{TargetTransport, docker::DockerBackend};
@@ -209,6 +209,68 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
     }
 }
 
+fn header_text(headers: &HeaderMap, name: &str) -> String {
+    let value = headers.get(name).and_then(|v| v.to_str().ok());
+    value.unwrap_or("-").to_owned()
+}
+
+/// One line per HTTP request, so failed client handshakes are visible in the logs.
+/// Health probes are skipped; query strings and credentials are never logged.
+async fn access_log(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_owned();
+    if matches!(path.as_str(), "/healthz" | "/readyz") {
+        return next.run(request).await;
+    }
+    let method = request.method().clone();
+    let user_agent = header_text(request.headers(), "user-agent");
+    let protocol_version = header_text(request.headers(), "mcp-protocol-version");
+
+    let response = next.run(request).await;
+    tracing::info!(
+        %method,
+        path,
+        status = response.status().as_u16(),
+        user_agent,
+        protocol_version,
+        "http request"
+    );
+    response
+}
+
+/// OAuth discovery/authorization endpoints plus the authenticated `/mcp` service.
+fn mcp_and_oauth_routes<H: rmcp::ServerHandler>(
+    oauth_state: OAuthState,
+    mcp_service: StreamableHttpService<H, LocalSessionManager>,
+) -> Router {
+    // `route_layer` keeps authentication off the fallback, so unknown paths are 404.
+    let protected_mcp = Router::new().nest_service("/mcp", mcp_service).route_layer(
+        middleware::from_fn_with_state(oauth_state.clone(), oauth::auth_middleware),
+    );
+
+    Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth::protected_resource_metadata),
+        )
+        // RFC 9728 path-suffixed location for the `/mcp` resource.
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth::protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth::authorization_server_metadata),
+        )
+        .route("/oauth/register", post(oauth::register_client))
+        .route(
+            "/oauth/authorize",
+            get(oauth::authorize_get).post(oauth::authorize_post),
+        )
+        .route("/oauth/token", post(oauth::token_endpoint))
+        .with_state(oauth_state)
+        .merge(protected_mcp)
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -379,31 +441,6 @@ async fn main() -> anyhow::Result<()> {
         templates_count,
     };
 
-    let protected_mcp =
-        Router::new()
-            .nest_service("/mcp", mcp_service)
-            .layer(middleware::from_fn_with_state(
-                oauth_state.clone(),
-                oauth::auth_middleware,
-            ));
-
-    let oauth_routes = Router::new()
-        .route(
-            "/.well-known/oauth-protected-resource",
-            get(oauth::protected_resource_metadata),
-        )
-        .route(
-            "/.well-known/oauth-authorization-server",
-            get(oauth::authorization_server_metadata),
-        )
-        .route("/oauth/register", post(oauth::register_client))
-        .route(
-            "/oauth/authorize",
-            get(oauth::authorize_get).post(oauth::authorize_post),
-        )
-        .route("/oauth/token", post(oauth::token_endpoint))
-        .with_state(oauth_state);
-
     let health_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -411,9 +448,9 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .merge(health_routes)
-        .merge(oauth_routes)
-        .merge(protected_mcp)
+        .merge(mcp_and_oauth_routes(oauth_state, mcp_service))
         .layer(build_cors_layer(&cfg.cors_allowed_origins))
+        .layer(middleware::from_fn(access_log))
         .layer(TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(&cfg.bind).await?;
@@ -427,6 +464,7 @@ async fn main() -> anyhow::Result<()> {
         json_response = cfg.json_response,
         max_request_body_bytes = cfg.max_request_body_bytes,
         oauth_enabled = cfg.oauth_enabled,
+        oauth_state_file = ?cfg.oauth_state_file,
         allowlist_entries = cfg.auth_allowlist_cidrs.len(),
         allowlist_only = cfg.auth_allowlist_only,
         trust_proxy_headers = cfg.trust_proxy_headers,
@@ -714,5 +752,27 @@ mod tests {
                 "sandbox-mcp:8080",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn serves_path_suffixed_metadata_and_404s_unknown_paths() {
+        use clap::Parser;
+        let cfg = Config::parse_from(["sandbox-mcp", "--bearer-token=t"]);
+        let service = StreamableHttpService::<TestServer, LocalSessionManager>::new(
+            || Ok(TestServer),
+            build_local_session_manager(3600).into(),
+            build_streamable_http_config(true, true, 15, 16_777_216, default_test_hosts()),
+        );
+        let app = mcp_and_oauth_routes(OAuthState::new(cfg), service);
+
+        for (path, expected) in [
+            ("/.well-known/oauth-protected-resource/mcp", StatusCode::OK),
+            ("/.well-known/openid-configuration", StatusCode::NOT_FOUND),
+            ("/mcp", StatusCode::UNAUTHORIZED),
+        ] {
+            let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+        }
     }
 }

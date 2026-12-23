@@ -120,6 +120,7 @@ struct FileOAuthConfig {
     bearer_token: Option<String>,
     access_token_ttl_secs: Option<u64>,
     refresh_token_ttl_secs: Option<u64>,
+    state_file: Option<PathBuf>,
     allowlist_cidrs: Option<Vec<String>>,
     allowlist_only: Option<bool>,
     trust_proxy_headers: Option<bool>,
@@ -287,6 +288,10 @@ pub struct Config {
     /// Refresh token TTL in seconds
     #[arg(long, env = "MCP_REFRESH_TOKEN_TTL_SECS", default_value_t = 2_592_000)]
     pub refresh_token_ttl_secs: u64,
+
+    /// File that keeps OAuth clients and tokens across restarts (in-memory only when unset)
+    #[arg(long, env = "MCP_OAUTH_STATE_FILE")]
+    pub oauth_state_file: Option<PathBuf>,
 
     /// Docker daemon host URI (e.g. unix:///var/run/docker.sock or tcp://docker-proxy:2375)
     #[arg(long, env = "MCP_DOCKER_HOST")]
@@ -479,6 +484,11 @@ impl Config {
             self.refresh_token_ttl_secs,
             file.oauth.refresh_token_ttl_secs
         );
+        set_opt_if_default!(
+            "oauth_state_file",
+            self.oauth_state_file,
+            file.oauth.state_file
+        );
         set_if_default!(
             "auth_allowlist_cidrs",
             self.auth_allowlist_cidrs,
@@ -605,6 +615,11 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        if let Some(p) = &self.oauth_state_file
+            && p.as_os_str().is_empty()
+        {
+            self.oauth_state_file = None;
+        }
         if let Some(p) = &self.sandbox_templates_file
             && p.as_os_str().is_empty()
         {

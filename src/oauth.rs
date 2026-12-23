@@ -12,9 +12,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    io::Write,
     net::{IpAddr, SocketAddr},
+    path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
@@ -28,10 +30,20 @@ pub struct OAuthState {
     pub inner: Arc<RwLock<OAuthStore>>,
 }
 
+/// Upper bound on remembered dynamic client registrations (the endpoint is unauthenticated).
+const MAX_CLIENTS: usize = 1000;
+
 #[derive(Default)]
 pub struct OAuthStore {
-    clients: HashMap<String, RegisteredClient>,
     auth_codes: HashMap<String, AuthCodeRecord>,
+    persisted: PersistedState,
+}
+
+/// The part of the store that survives restarts. Token maps are keyed by
+/// [`OAuthState::token_key`], so the file never holds a usable token.
+#[derive(Default, Serialize, Deserialize)]
+struct PersistedState {
+    clients: HashMap<String, RegisteredClient>,
     access_tokens: HashMap<String, TokenRecord>,
     refresh_tokens: HashMap<String, TokenRecord>,
 }
@@ -39,6 +51,7 @@ pub struct OAuthStore {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RegisteredClient {
     pub client_id: String,
+    pub client_id_issued_at: u64,
     pub client_name: Option<String>,
     pub redirect_uris: Vec<String>,
     pub grant_types: Vec<String>,
@@ -57,21 +70,54 @@ struct AuthCodeRecord {
     expires_at: Instant,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct TokenRecord {
     client_id: String,
     scope: String,
     resource: Option<String>,
-    expires_at: Instant,
+    /// Unix timestamp in seconds.
+    expires_at: u64,
 }
 
 impl OAuthState {
     pub fn new(config: Config) -> Self {
         let allowlist = IpAllowlist::parse(&config.auth_allowlist_cidrs).unwrap_or_default();
+        let persisted = config
+            .oauth_state_file
+            .as_deref()
+            .map(load_state)
+            .unwrap_or_default();
         Self {
             config,
             allowlist: Arc::new(allowlist),
-            inner: Arc::new(RwLock::new(OAuthStore::default())),
+            inner: Arc::new(RwLock::new(OAuthStore {
+                auth_codes: HashMap::new(),
+                persisted,
+            })),
+        }
+    }
+
+    /// Storage key for a token. Mixing in the admin password means that changing
+    /// `MCP_OAUTH_PASSWORD` revokes every previously issued token.
+    fn token_key(&self, token: &str) -> String {
+        let password = self.config.oauth_password.as_deref().unwrap_or("");
+        let mut hasher = Sha256::new();
+        hasher.update((password.len() as u64).to_be_bytes());
+        hasher.update(password.as_bytes());
+        hasher.update(token.as_bytes());
+        URL_SAFE_NO_PAD.encode(hasher.finalize())
+    }
+
+    /// Drop expired tokens and write the state file. Call with the write lock held.
+    fn persist(&self, state: &mut PersistedState) {
+        let now = unix_now();
+        state.access_tokens.retain(|_, r| r.expires_at > now);
+        state.refresh_tokens.retain(|_, r| r.expires_at > now);
+
+        if let Some(path) = &self.config.oauth_state_file
+            && let Err(e) = save_state(path, state)
+        {
+            tracing::warn!(path = %path.display(), error = %e, "failed to save OAuth state");
         }
     }
 
@@ -92,13 +138,51 @@ impl OAuthState {
 
     async fn validate_redirect_uri(&self, client_id: &str, redirect_uri: &str) -> bool {
         let store = self.inner.read().await;
-        if let Some(client) = store.clients.get(client_id) {
+        if let Some(client) = store.persisted.clients.get(client_id) {
             client.redirect_uris.iter().any(|u| u == redirect_uri)
         } else {
             // Allow unregistered public clients for MCP client compatibility (PKCE S256 still required).
             true
         }
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn load_state(path: &Path) -> PersistedState {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %path.display(), error = %e, "failed to read OAuth state");
+            }
+            return PersistedState::default();
+        }
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        tracing::warn!(path = %path.display(), error = %e, "ignoring unreadable OAuth state");
+        PersistedState::default()
+    })
+}
+
+fn save_state(path: &Path, state: &PersistedState) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&tmp)?;
+    file.write_all(&serde_json::to_vec(state)?)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 fn random_token(bytes: usize) -> String {
@@ -139,7 +223,7 @@ pub async fn authorization_server_metadata(State(state): State<OAuthState>) -> i
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
         "scopes_supported": ["sandbox:read", "sandbox:write", "sandbox:exec"],
     }))
 }
@@ -158,26 +242,39 @@ pub async fn register_client(
     State(state): State<OAuthState>,
     Json(req): Json<RegisterRequest>,
 ) -> impl IntoResponse {
+    tracing::info!(
+        client_name = ?req.client_name,
+        redirect_uris = ?req.redirect_uris,
+        requested_auth_method = ?req.token_endpoint_auth_method,
+        "oauth client registration"
+    );
     let client_id = format!("mcp_{}", random_token(16));
     let client = RegisteredClient {
         client_id: client_id.clone(),
+        client_id_issued_at: unix_now(),
         client_name: req.client_name,
         redirect_uris: req.redirect_uris,
         grant_types: req
             .grant_types
             .unwrap_or_else(|| vec!["authorization_code".into(), "refresh_token".into()]),
         response_types: req.response_types.unwrap_or_else(|| vec!["code".into()]),
-        token_endpoint_auth_method: req
-            .token_endpoint_auth_method
-            .unwrap_or_else(|| "none".into()),
+        // Every client is a public PKCE client and no secret is ever issued, so
+        // don't echo back `client_secret_*` (RFC 7591 §3.2.1 permits replacing it).
+        token_endpoint_auth_method: "none".into(),
     };
 
-    state
-        .inner
-        .write()
-        .await
-        .clients
-        .insert(client_id, client.clone());
+    let mut store = state.inner.write().await;
+    let clients = &mut store.persisted.clients;
+    if clients.len() >= MAX_CLIENTS
+        && let Some(oldest) = clients
+            .values()
+            .min_by_key(|c| c.client_id_issued_at)
+            .map(|c| c.client_id.clone())
+    {
+        clients.remove(&oldest);
+    }
+    clients.insert(client_id, client.clone());
+    state.persist(&mut store.persisted);
     (StatusCode::CREATED, Json(client))
 }
 
@@ -360,6 +457,15 @@ pub struct TokenRequest {
     pub resource: Option<String>,
 }
 
+fn token_error(error: &str, description: &str) -> Response {
+    tracing::warn!(error, description, "oauth token request rejected");
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error": error, "error_description": description})),
+    )
+        .into_response()
+}
+
 /// POST /oauth/token — exchanges authorization code (PKCE S256) or refresh_token for access token
 pub async fn token_endpoint(
     State(state): State<OAuthState>,
@@ -368,18 +474,10 @@ pub async fn token_endpoint(
     match req.grant_type.as_str() {
         "authorization_code" => {
             let Some(code) = req.code else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid_request", "error_description": "missing code"})),
-                )
-                    .into_response();
+                return token_error("invalid_request", "missing code");
             };
             let Some(verifier) = req.code_verifier else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid_request", "error_description": "missing code_verifier"})),
-                )
-                    .into_response();
+                return token_error("invalid_request", "missing code_verifier");
             };
 
             let record = {
@@ -388,75 +486,56 @@ pub async fn token_endpoint(
             };
 
             let Some(rec) = record else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid_grant", "error_description": "invalid or expired code"})),
-                )
-                    .into_response();
+                return token_error("invalid_grant", "invalid or expired code");
             };
 
             if Instant::now() > rec.expires_at {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid_grant", "error_description": "code expired"})),
-                )
-                    .into_response();
+                return token_error("invalid_grant", "code expired");
             }
 
             if let Some(cid) = &req.client_id
                 && !cid.is_empty()
                 && cid != &rec.client_id
             {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid_grant", "error_description": "client_id mismatch"})),
-                )
-                    .into_response();
+                return token_error("invalid_grant", "client_id mismatch");
             }
 
             if let Some(redir) = &req.redirect_uri
                 && redir != &rec.redirect_uri
             {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid_grant", "error_description": "redirect_uri mismatch"})),
-                )
-                    .into_response();
+                return token_error("invalid_grant", "redirect_uri mismatch");
             }
 
             if rec.code_challenge_method != "S256"
                 || !verify_pkce_s256(&verifier, &rec.code_challenge)
             {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid_grant", "error_description": "PKCE verification failed"})),
-                )
-                    .into_response();
+                return token_error("invalid_grant", "PKCE verification failed");
             }
 
             let access_token = random_token(32);
             let refresh_token = random_token(32);
-            let now = Instant::now();
+            let now = unix_now();
 
             let mut store = state.inner.write().await;
-            store.access_tokens.insert(
-                access_token.clone(),
+            store.persisted.access_tokens.insert(
+                state.token_key(&access_token),
                 TokenRecord {
                     client_id: rec.client_id.clone(),
                     scope: rec.scope.clone(),
                     resource: rec.resource.clone().or(req.resource),
-                    expires_at: now + Duration::from_secs(state.config.access_token_ttl_secs),
+                    expires_at: now.saturating_add(state.config.access_token_ttl_secs),
                 },
             );
-            store.refresh_tokens.insert(
-                refresh_token.clone(),
+            store.persisted.refresh_tokens.insert(
+                state.token_key(&refresh_token),
                 TokenRecord {
                     client_id: rec.client_id,
                     scope: rec.scope.clone(),
                     resource: rec.resource,
-                    expires_at: now + Duration::from_secs(state.config.refresh_token_ttl_secs),
+                    expires_at: now.saturating_add(state.config.refresh_token_ttl_secs),
                 },
             );
+            state.persist(&mut store.persisted);
 
             Json(serde_json::json!({
                 "access_token": access_token,
@@ -469,55 +548,46 @@ pub async fn token_endpoint(
         }
         "refresh_token" => {
             let Some(rt) = req.refresh_token else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid_request", "error_description": "missing refresh_token"})),
-                )
-                    .into_response();
+                return token_error("invalid_request", "missing refresh_token");
             };
 
             let mut store = state.inner.write().await;
-            let Some(rec) = store.refresh_tokens.get(&rt).cloned() else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid_grant", "error_description": "invalid refresh_token"})),
-                )
-                    .into_response();
+            let Some(rec) = store
+                .persisted
+                .refresh_tokens
+                .get(&state.token_key(&rt))
+                .cloned()
+            else {
+                return token_error("invalid_grant", "invalid refresh_token");
             };
-            if Instant::now() > rec.expires_at {
-                store.refresh_tokens.remove(&rt);
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid_grant", "error_description": "refresh_token expired"})),
-                )
-                    .into_response();
+            if unix_now() >= rec.expires_at {
+                return token_error("invalid_grant", "refresh_token expired");
             }
 
             let access_token = random_token(32);
-            store.access_tokens.insert(
-                access_token.clone(),
+            store.persisted.access_tokens.insert(
+                state.token_key(&access_token),
                 TokenRecord {
                     client_id: rec.client_id,
                     scope: rec.scope.clone(),
                     resource: rec.resource,
-                    expires_at: Instant::now()
-                        + Duration::from_secs(state.config.access_token_ttl_secs),
+                    expires_at: unix_now().saturating_add(state.config.access_token_ttl_secs),
                 },
             );
+            state.persist(&mut store.persisted);
 
+            // Repeat the refresh token: some clients replace their stored token set
+            // with this response and would otherwise lose it.
             Json(serde_json::json!({
                 "access_token": access_token,
                 "token_type": "Bearer",
                 "expires_in": state.config.access_token_ttl_secs,
+                "refresh_token": rt,
                 "scope": rec.scope,
             }))
             .into_response()
         }
-        _ => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "unsupported_grant_type"})),
-        )
-            .into_response(),
+        other => token_error("unsupported_grant_type", other),
     }
 }
 
@@ -571,10 +641,10 @@ pub async fn auth_middleware(
             let valid_oauth = {
                 let store = state.inner.read().await;
                 store
+                    .persisted
                     .access_tokens
-                    .get(tok)
-                    .map(|r| Instant::now() <= r.expires_at)
-                    .unwrap_or(false)
+                    .get(&state.token_key(tok))
+                    .is_some_and(|r| unix_now() < r.expires_at)
             };
             if valid_oauth {
                 return next.run(request).await;
@@ -669,6 +739,7 @@ mod tests {
             trust_proxy_headers: false,
             access_token_ttl_secs: 3600,
             refresh_token_ttl_secs: 3600,
+            oauth_state_file: None,
             docker_host: None,
             docker_managed_only: true,
             sandbox_templates_file: None,
@@ -777,5 +848,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
+
+    async fn body_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn refresh_request(token: &str) -> Form<TokenRequest> {
+        Form(TokenRequest {
+            grant_type: "refresh_token".into(),
+            code: None,
+            redirect_uri: None,
+            client_id: None,
+            code_verifier: None,
+            refresh_token: Some(token.into()),
+            resource: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn tokens_survive_restart_and_password_change_revokes_them() {
+        let dir = std::env::temp_dir().join(format!("sandbox-mcp-test-{}", random_token(8)));
+        let mut cfg = base_cfg();
+        cfg.bearer_token = None;
+        cfg.oauth_password = Some("pw".into());
+        cfg.oauth_state_file = Some(dir.join("oauth.json"));
+
+        let before = OAuthState::new(cfg.clone());
+        {
+            let mut store = before.inner.write().await;
+            store.persisted.refresh_tokens.insert(
+                before.token_key("refresh-me"),
+                TokenRecord {
+                    client_id: "c".into(),
+                    scope: "sandbox:read".into(),
+                    resource: None,
+                    expires_at: unix_now() + 600,
+                },
+            );
+            before.persist(&mut store.persisted);
+        }
+
+        // "Restart": a fresh state loaded from the same file can still refresh.
+        let after = OAuthState::new(cfg.clone());
+        let response = token_endpoint(State(after), refresh_request("refresh-me")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let tokens = body_json(response).await;
+        assert_eq!(tokens["refresh_token"], "refresh-me");
+        let access = tokens["access_token"].as_str().unwrap();
+
+        // The access token issued after that restart also survives the next one.
+        let r = test_app(cfg.clone())
+            .oneshot(req_from("8.8.8.8", Some(access), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let on_disk = std::fs::read_to_string(dir.join("oauth.json")).unwrap();
+        assert!(!on_disk.contains(access) && !on_disk.contains("refresh-me"));
+
+        cfg.oauth_password = Some("changed".into());
+        let r = test_app(cfg.clone())
+            .oneshot(req_from("8.8.8.8", Some(access), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let response =
+            token_endpoint(State(OAuthState::new(cfg)), refresh_request("refresh-me")).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn registration_never_claims_a_client_secret() {
+        let response = register_client(
+            State(OAuthState::new(base_cfg())),
+            Json(RegisterRequest {
+                client_name: Some("Google".into()),
+                redirect_uris: vec!["https://oauth-redirect.googleusercontent.com/r/x".into()],
+                grant_types: None,
+                response_types: None,
+                token_endpoint_auth_method: Some("client_secret_post".into()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = body_json(response).await;
+        assert_eq!(body["token_endpoint_auth_method"], "none");
+        assert!(body.get("client_secret").is_none());
     }
 }

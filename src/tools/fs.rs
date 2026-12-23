@@ -10,11 +10,12 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+// Inlined and without per-variant docs so the schema stays a plain string enum
+// instead of `$ref` + `oneOf`, which Gemini rejects.
+#[schemars(inline)]
 pub enum WriteEncoding {
-    /// UTF-8 plain text (default)
     #[default]
     Utf8,
-    /// Standard base64-encoded binary payload (ASCII whitespace is ignored)
     Base64,
 }
 

@@ -35,6 +35,9 @@ services:
       SANDBOX_BACKEND: docker
       MCP_DOCKER_HOST: ${MCP_DOCKER_HOST:-tcp://docker-proxy:2375}
       MCP_DOCKER_MANAGED_ONLY: ${MCP_DOCKER_MANAGED_ONLY:-true}
+    volumes:
+      # OAuth clients and tokens; without this, every redeploy forces a new login.
+      - sandbox-mcp-data:/var/lib/sandbox-mcp
     networks:
       - ctrl-net
       - edge-net
@@ -67,3 +70,6 @@ networks:
   ctrl-net:
     internal: true
   edge-net:
+
+volumes:
+  sandbox-mcp-data:

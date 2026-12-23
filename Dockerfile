@@ -9,7 +9,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 ENV MCP_BIND=0.0.0.0:8080 \
-    MCP_OAUTH_ENABLED=true
+    MCP_OAUTH_ENABLED=true \
+    MCP_OAUTH_STATE_FILE=/var/lib/sandbox-mcp/oauth-state.json
+
+# Keeps OAuth logins across container recreation.
+VOLUME ["/var/lib/sandbox-mcp"]
 
 EXPOSE 8080
 
