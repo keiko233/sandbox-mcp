@@ -32,6 +32,7 @@ pub struct DockerBackend {
     pub(super) default_auto_remove: bool,
     pub(super) workspace_host_dir: Option<String>,
     pub(super) default_timeout_secs: u64,
+    pub(super) max_timeout_secs: u64,
     pub(super) max_output_bytes: usize,
 }
 
@@ -70,6 +71,7 @@ impl DockerBackend {
             default_auto_remove: cfg.sandbox_default_auto_remove,
             workspace_host_dir: cfg.sandbox_workspace_host_dir.clone(),
             default_timeout_secs: cfg.timeout_secs,
+            max_timeout_secs: cfg.max_timeout_secs,
             max_output_bytes: cfg.max_output_bytes,
         })
     }
@@ -95,6 +97,14 @@ impl DockerBackend {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn resolve_timeout(&self, requested: Option<u64>) -> crate::config::ResolvedTimeout {
+        crate::config::resolve_exec_timeout(
+            self.default_timeout_secs,
+            self.max_timeout_secs,
+            requested,
+        )
     }
 
     pub(super) fn truncate(&self, s: String) -> String {

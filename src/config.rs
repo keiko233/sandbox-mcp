@@ -7,6 +7,39 @@ use std::{
 };
 
 pub const DEFAULT_CONFIG_FILE: &str = "/etc/sandbox-mcp/config.toml";
+pub const DEFAULT_MAX_TIMEOUT_SECS: u64 = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedTimeout {
+    pub effective_secs: u64,
+    pub requested_secs: Option<u64>,
+    pub clamped: bool,
+}
+
+/// Resolve effective one-shot execution timeout, treating `0` as unset and clamping
+/// to `max_secs` (when `max_secs > 0`) so responses complete before ~60s MCP RPC limits.
+pub fn resolve_exec_timeout(
+    default_secs: u64,
+    max_secs: u64,
+    requested: Option<u64>,
+) -> ResolvedTimeout {
+    let base = requested
+        .filter(|s| *s > 0)
+        .unwrap_or_else(|| default_secs.max(1));
+    if max_secs > 0 && base > max_secs {
+        ResolvedTimeout {
+            effective_secs: max_secs,
+            requested_secs: requested,
+            clamped: true,
+        }
+    } else {
+        ResolvedTimeout {
+            effective_secs: base,
+            requested_secs: requested,
+            clamped: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -103,6 +136,7 @@ struct FileServerConfig {
     bind: Option<String>,
     public_url: Option<String>,
     timeout_secs: Option<u64>,
+    max_timeout_secs: Option<u64>,
     max_output_bytes: Option<usize>,
     cors_allowed_origins: Option<Vec<String>>,
     stateless_mode: Option<bool>,
@@ -218,6 +252,10 @@ pub struct Config {
     /// Default command execution timeout in seconds
     #[arg(long, env = "MCP_TIMEOUT_SECS", default_value_t = 30)]
     pub timeout_secs: u64,
+
+    /// Maximum one-shot command execution timeout in seconds (defaults to 50s to stay below ~60s MCP client RPC deadlines; 0 = uncapped)
+    #[arg(long, env = "MCP_MAX_TIMEOUT_SECS", default_value_t = DEFAULT_MAX_TIMEOUT_SECS)]
+    pub max_timeout_secs: u64,
 
     /// Maximum stdout/stderr/file output bytes returned per tool call
     #[arg(long, env = "MCP_MAX_OUTPUT_BYTES", default_value_t = 65_536)]
@@ -435,6 +473,11 @@ impl Config {
         set_if_default!("bind", self.bind, file.server.bind);
         set_if_default!("public_url", self.public_url, file.server.public_url);
         set_if_default!("timeout_secs", self.timeout_secs, file.server.timeout_secs);
+        set_if_default!(
+            "max_timeout_secs",
+            self.max_timeout_secs,
+            file.server.max_timeout_secs
+        );
         set_if_default!(
             "max_output_bytes",
             self.max_output_bytes,
@@ -671,6 +714,9 @@ impl Config {
             ));
         }
 
+        if self.timeout_secs == 0 {
+            return Err(anyhow!("server.timeout_secs must be >= 1"));
+        }
         if self.max_request_body_bytes == 0 {
             return Err(anyhow!("server.max_request_body_bytes must be >= 1"));
         }
@@ -1068,5 +1114,50 @@ container = "c2"
         let res = load_from_args(&["sandbox-mcp", "--config-file", path.to_str().unwrap()]);
         std::fs::remove_file(&path).ok();
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn resolves_and_clamps_exec_timeouts() {
+        assert_eq!(
+            resolve_exec_timeout(30, 50, None),
+            ResolvedTimeout {
+                effective_secs: 30,
+                requested_secs: None,
+                clamped: false,
+            }
+        );
+        assert_eq!(
+            resolve_exec_timeout(30, 50, Some(0)),
+            ResolvedTimeout {
+                effective_secs: 30,
+                requested_secs: Some(0),
+                clamped: false,
+            }
+        );
+        assert_eq!(
+            resolve_exec_timeout(30, 50, Some(45)),
+            ResolvedTimeout {
+                effective_secs: 45,
+                requested_secs: Some(45),
+                clamped: false,
+            }
+        );
+        assert_eq!(
+            resolve_exec_timeout(30, 50, Some(180)),
+            ResolvedTimeout {
+                effective_secs: 50,
+                requested_secs: Some(180),
+                clamped: true,
+            }
+        );
+        assert_eq!(
+            resolve_exec_timeout(30, 0, Some(180)),
+            ResolvedTimeout {
+                effective_secs: 180,
+                requested_secs: Some(180),
+                clamped: false,
+            }
+        );
+        assert!(load_from_args(&["sandbox-mcp", "--timeout-secs", "0"]).is_err());
     }
 }

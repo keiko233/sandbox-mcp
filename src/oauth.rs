@@ -724,6 +724,7 @@ mod tests {
             bind: "127.0.0.1:8080".into(),
             public_url: "http://localhost:8080".into(),
             timeout_secs: 30,
+            max_timeout_secs: 50,
             max_output_bytes: 65_536,
             cors_allowed_origins: vec![],
             stateless_mode: true,

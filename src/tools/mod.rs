@@ -13,7 +13,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Instant};
 
 use crate::{
     backend::docker::DockerBackend,
@@ -75,6 +75,15 @@ impl SandboxServer {
     }
 
     fn build_instructions(&self) -> String {
+        let timeout_hint = if self.config.max_timeout_secs > 0 {
+            format!(
+                " One-shot `exec_command` calls are capped at {}s (default {}s) so partial output returns before ~60s MCP client RPC deadlines; use `pty_open` / `pty_write` / `pty_read` for long-running builds or `--watch` commands.",
+                self.config.max_timeout_secs, self.config.timeout_secs
+            )
+        } else {
+            String::new()
+        };
+
         if self.config.is_fixed_single() {
             let target = self
                 .config
@@ -82,7 +91,7 @@ impl SandboxServer {
                 .map(|t| t.id.as_str())
                 .unwrap_or("default");
             format!(
-                "Sandbox MCP server (mode=fixed-single, target={target}). Lifecycle management tools are disabled; use exec_command, persistent PTY tools (pty_*), and file tools (read_file, write_file, list_dir) directly without specifying a sandbox id."
+                "Sandbox MCP server (mode=fixed-single, target={target}). Lifecycle management tools are disabled; use exec_command, persistent PTY tools (pty_*), and file tools (read_file, write_file, list_dir) directly without specifying a sandbox id.{timeout_hint}"
             )
         } else if self.config.is_fixed_multi() {
             let ids = self
@@ -93,10 +102,12 @@ impl SandboxServer {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "Sandbox MCP server (mode=fixed-multi, targets=[{ids}]). Lifecycle management tools are disabled; call list_sandboxes to inspect configured targets, and use exec_command, pty_*, and file tools with the `sandbox` parameter."
+                "Sandbox MCP server (mode=fixed-multi, targets=[{ids}]). Lifecycle management tools are disabled; call list_sandboxes to inspect configured targets, and use exec_command, pty_*, and file tools with the `sandbox` parameter.{timeout_hint}"
             )
         } else {
-            "Sandbox MCP server (mode=dynamic): manage sandbox lifecycle (templates, images, create/start/stop/restart/remove/inspect/logs), execute commands, open persistent PTY sessions, and read/write files inside sandboxes.".to_string()
+            format!(
+                "Sandbox MCP server (mode=dynamic): manage sandbox lifecycle (templates, images, create/start/stop/restart/remove/inspect/logs), execute commands, open persistent PTY sessions, and read/write files inside sandboxes.{timeout_hint}"
+            )
         }
     }
 }
@@ -111,13 +122,16 @@ fn build_tool_list(cfg: &Config) -> Vec<Tool> {
         tools.push(lifecycle::fixed_list_sandboxes_tool());
     }
 
-    tools.push(exec::tool(single));
+    tools.push(exec::tool(single, cfg.timeout_secs, cfg.max_timeout_secs));
     tools.extend(pty::tools(single));
     tools.extend(fs::tools(single));
     tools
 }
 
-pub(super) fn tool_def<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
+pub(super) fn tool_def<T: JsonSchema>(
+    name: &'static str,
+    description: impl Into<Cow<'static, str>>,
+) -> Tool {
     let schema = schemars::schema_for!(T);
     let mut obj = serde_json::to_value(schema)
         .ok()
@@ -306,6 +320,7 @@ mod tests {
             bind: "127.0.0.1:8080".into(),
             public_url: "http://localhost:8080".into(),
             timeout_secs: 30,
+            max_timeout_secs: 50,
             max_output_bytes: 65_536,
             cors_allowed_origins: vec![],
             stateless_mode: true,
@@ -429,6 +444,10 @@ mod tests {
         assert!(!schema_has_prop(&tools, "read_file", "sandbox"));
         assert!(!schema_has_prop(&tools, "write_file", "sandbox"));
         assert!(!schema_has_prop(&tools, "list_dir", "sandbox"));
+
+        let exec_tool = tools.iter().find(|t| t.name == "exec_command").unwrap();
+        let desc = exec_tool.description.as_deref().unwrap_or_default();
+        assert!(desc.contains("default timeout 30s, max 50s"));
     }
 
     #[test]

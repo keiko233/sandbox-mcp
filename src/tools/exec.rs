@@ -21,7 +21,7 @@ pub struct ExecSingleParams {
     pub env: Option<Vec<String>>,
     /// User to run the command as (e.g. `root`, `1000:1000`)
     pub user: Option<String>,
-    /// Timeout override in seconds
+    /// Timeout override in seconds (clamped to server max_timeout_secs, default 50s, so partial output returns before ~60s MCP client RPC deadlines)
     pub timeout_secs: Option<u64>,
 }
 
@@ -41,28 +41,50 @@ pub struct ExecMultiParams {
     pub env: Option<Vec<String>>,
     /// User to run the command as (e.g. `root`, `1000:1000`)
     pub user: Option<String>,
-    /// Timeout override in seconds
+    /// Timeout override in seconds (clamped to server max_timeout_secs, default 50s, so partial output returns before ~60s MCP client RPC deadlines)
     pub timeout_secs: Option<u64>,
 }
 
-pub fn tool(single: bool) -> Tool {
-    if single {
-        tool_def::<ExecSingleParams>(
-            "exec_command",
-            "Execute a one-shot command inside the sandbox (non-TTY, separated stdout/stderr and exit code).",
+pub fn tool(single: bool, default_timeout_secs: u64, max_timeout_secs: u64) -> Tool {
+    let noun = if single { "the sandbox" } else { "a sandbox" };
+    let desc = if max_timeout_secs > 0 {
+        format!(
+            "Execute a one-shot command inside {noun} (non-TTY, separated stdout/stderr and exit code; default timeout {default_timeout_secs}s, max {max_timeout_secs}s to stay below ~60s MCP client RPC deadlines — use pty_open/pty_read for long-running or --watch commands)."
         )
     } else {
-        tool_def::<ExecMultiParams>(
-            "exec_command",
-            "Execute a one-shot command inside a sandbox (non-TTY, separated stdout/stderr and exit code).",
+        format!(
+            "Execute a one-shot command inside {noun} (non-TTY, separated stdout/stderr and exit code; default timeout {default_timeout_secs}s — use pty_open/pty_read for interactive or long-running commands)."
         )
+    };
+    if single {
+        tool_def::<ExecSingleParams>("exec_command", desc)
+    } else {
+        tool_def::<ExecMultiParams>("exec_command", desc)
     }
 }
 
 fn format_exec_result(res: &ExecResult) -> CallToolResult {
+    if !res.timed_out {
+        return text_ok(format!(
+            "exit_code: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            res.exit_code, res.stdout, res.stderr
+        ));
+    }
+
+    let header = match (res.timeout_clamped, res.requested_timeout_secs) {
+        (true, Some(req)) => format!(
+            "exit_code: {} (timed out after {}s; requested {}s was clamped to server max_timeout_secs={}s)",
+            res.exit_code, res.effective_timeout_secs, req, res.effective_timeout_secs
+        ),
+        _ => format!(
+            "exit_code: {} (timed out after {}s)",
+            res.exit_code, res.effective_timeout_secs
+        ),
+    };
+
     text_ok(format!(
-        "exit_code: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-        res.exit_code, res.stdout, res.stderr
+        "{header}\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- timeout ---\nCommand did not finish within {}s (capped below ~60s MCP client RPC deadlines) and partial output above was preserved. For long-running builds, installs, or `--watch` loops, poll in shorter steps or use `pty_open` / `pty_write` / `pty_read`.",
+        res.stdout, res.stderr, res.effective_timeout_secs
     ))
 }
 
@@ -132,7 +154,8 @@ pub async fn exec_command(server: &SandboxServer, args: Option<JsonObject>) -> C
         .await
     {
         // A completed child process with a non-zero exit code (e.g. `grep` no-match
-        // or failing checks) is a normal command outcome, not an MCP tool error.
+        // or failing checks) or a soft execution timeout is a structured command
+        // outcome, not an MCP transport/tool error.
         Ok(res) => format_exec_result(&res),
         Err(e) => text_err(e),
     }
@@ -156,6 +179,8 @@ mod tests {
             exit_code: 0,
             stdout: "hello\n".into(),
             stderr: String::new(),
+            effective_timeout_secs: 30,
+            ..Default::default()
         });
         assert_ne!(res.is_error, Some(true));
         assert_eq!(
@@ -170,11 +195,34 @@ mod tests {
             exit_code: 1,
             stdout: String::new(),
             stderr: "pattern not found\n".into(),
+            effective_timeout_secs: 30,
+            ..Default::default()
         });
         assert_ne!(res.is_error, Some(true));
         assert_eq!(
             first_text(&res),
             "exit_code: 1\n--- stdout ---\n\n--- stderr ---\npattern not found\n"
         );
+    }
+
+    #[test]
+    fn timed_out_command_preserves_partial_output_and_clamped_notice() {
+        let res = format_exec_result(&ExecResult {
+            exit_code: 124,
+            stdout: "check 1/3 passed\n".into(),
+            stderr: "waiting for check 2...\n".into(),
+            timed_out: true,
+            effective_timeout_secs: 50,
+            requested_timeout_secs: Some(180),
+            timeout_clamped: true,
+        });
+        assert_ne!(res.is_error, Some(true));
+        let txt = first_text(&res);
+        assert!(txt.starts_with(
+            "exit_code: 124 (timed out after 50s; requested 180s was clamped to server max_timeout_secs=50s)"
+        ));
+        assert!(txt.contains("check 1/3 passed\n"));
+        assert!(txt.contains("waiting for check 2...\n"));
+        assert!(txt.contains("pty_open"));
     }
 }

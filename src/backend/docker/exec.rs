@@ -122,16 +122,20 @@ impl DockerBackend {
             .await
             .with_context(|| format!("failed to create exec in container '{container}'"))?;
 
-        let timeout = Duration::from_secs(timeout_secs.unwrap_or(self.default_timeout_secs));
-        let (stdout, stderr) = tokio::time::timeout(timeout, async {
+        let resolved = self.resolve_timeout(timeout_secs);
+        let timeout = Duration::from_secs(resolved.effective_secs);
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+
+        // Keep stdout/stderr buffers outside `tokio::time::timeout` so partial output
+        // produced before the deadline is preserved instead of dropped on timeout.
+        let stream_outcome = tokio::time::timeout(timeout, async {
             let started = self
                 .docker
                 .start_exec(&exec.id, None)
                 .await
                 .context("failed to start exec")?;
 
-            let mut stdout_buf = Vec::new();
-            let mut stderr_buf = Vec::new();
             if let StartExecResults::Attached { mut output, .. } = started {
                 let cap = self.max_output_bytes.saturating_mul(2);
                 while let Some(chunk) = output.next().await {
@@ -150,22 +154,40 @@ impl DockerBackend {
                     }
                 }
             }
-            Ok::<_, anyhow::Error>((stdout_buf, stderr_buf))
+            Ok::<_, anyhow::Error>(())
         })
-        .await
-        .map_err(|_| anyhow!("exec timed out after {}s", timeout.as_secs()))??;
+        .await;
 
-        let inspect = self
-            .docker
-            .inspect_exec(&exec.id)
-            .await
-            .context("failed to inspect exec exit status")?;
+        match stream_outcome {
+            Ok(inner) => {
+                inner?;
+                let inspect = self
+                    .docker
+                    .inspect_exec(&exec.id)
+                    .await
+                    .context("failed to inspect exec exit status")?;
 
-        Ok(ExecResult {
-            exit_code: inspect.exit_code.unwrap_or(-1),
-            stdout: self.truncate(String::from_utf8_lossy(&stdout).to_string()),
-            stderr: self.truncate(String::from_utf8_lossy(&stderr).to_string()),
-        })
+                Ok(ExecResult {
+                    exit_code: inspect.exit_code.unwrap_or(-1),
+                    stdout: self.truncate(String::from_utf8_lossy(&stdout_buf).to_string()),
+                    stderr: self.truncate(String::from_utf8_lossy(&stderr_buf).to_string()),
+                    timed_out: false,
+                    effective_timeout_secs: resolved.effective_secs,
+                    requested_timeout_secs: resolved.requested_secs,
+                    timeout_clamped: resolved.clamped,
+                })
+            }
+            Err(_) => Ok(ExecResult {
+                // 124 matches POSIX/GNU `timeout(1)` exit status when a command times out.
+                exit_code: 124,
+                stdout: self.truncate(String::from_utf8_lossy(&stdout_buf).to_string()),
+                stderr: self.truncate(String::from_utf8_lossy(&stderr_buf).to_string()),
+                timed_out: true,
+                effective_timeout_secs: resolved.effective_secs,
+                requested_timeout_secs: resolved.requested_secs,
+                timeout_clamped: resolved.clamped,
+            }),
+        }
     }
 
     pub(super) async fn open_pty_in_target(

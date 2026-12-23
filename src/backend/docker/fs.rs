@@ -212,7 +212,7 @@ impl DockerBackend {
             }
         };
 
-        let timeout = Duration::from_secs(self.default_timeout_secs.max(10));
+        let timeout = Duration::from_secs(self.resolve_timeout(None).effective_secs.max(10));
         let exec_outcome = tokio::time::timeout(timeout, async {
             let started = match self.docker.start_exec(&exec.id, None).await {
                 Ok(s) => s,
@@ -427,7 +427,7 @@ impl DockerBackend {
             }
         };
 
-        let timeout = Duration::from_secs(self.default_timeout_secs.max(10));
+        let timeout = Duration::from_secs(self.resolve_timeout(None).effective_secs.max(10));
         let exec_outcome = tokio::time::timeout(timeout, async {
             let started = match self.docker.start_exec(&exec.id, None).await {
                 Ok(s) => s,
@@ -587,6 +587,12 @@ impl DockerBackend {
                 Some(10),
             )
             .await?;
+        if res.timed_out {
+            return Err(anyhow!(
+                "list_dir timed out after {}s",
+                res.effective_timeout_secs
+            ));
+        }
         if res.exit_code != 0 {
             return Err(anyhow!(
                 "list_dir failed (exit {}): {}",
