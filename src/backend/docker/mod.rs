@@ -10,7 +10,7 @@ use crate::{
     backend::{
         CreateSandboxSpec, ExecRequest, ExecResult, ImageInfo, LifecycleProvider, LineRange,
         LogsRequest, PtyAttachment, PtyOpenRequest, SandboxInfo, TargetHealth, TargetTransport,
-        WriteReport,
+        WriteFileOptions, WriteReport,
     },
     config::{Config, TargetSpec},
 };
@@ -208,8 +208,9 @@ impl TargetTransport for DockerBackend {
         target: &'a TargetSpec,
         path: &'a str,
         content: &'a [u8],
+        opts: WriteFileOptions,
     ) -> BoxFuture<'a, Result<WriteReport>> {
-        Box::pin(async move { self.write_file_in_target(target, path, content).await })
+        Box::pin(async move { self.write_file_in_target(target, path, content, opts).await })
     }
 
     fn list_dir<'a>(

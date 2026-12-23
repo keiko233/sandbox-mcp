@@ -1,11 +1,22 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use rmcp::model::{CallToolResult, JsonObject, Tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::{
-    backend::{LineRange, TargetTransport},
+    backend::{LineRange, TargetTransport, WriteFileOptions},
     tools::{SandboxServer, parse_args, text_err, text_ok, tool_def},
 };
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WriteEncoding {
+    /// UTF-8 plain text (default)
+    #[default]
+    Utf8,
+    /// Standard base64-encoded binary payload (ASCII whitespace is ignored)
+    Base64,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReadFileSingleParams {
@@ -33,8 +44,12 @@ pub struct ReadFileMultiParams {
 pub struct WriteFileSingleParams {
     /// Absolute path or path relative to sandbox working directory
     pub path: String,
-    /// Full file content to write
+    /// File content to write (UTF-8 text or base64 when `encoding` is `"base64"`)
     pub content: String,
+    /// Append to the target file instead of overwriting it (defaults to false)
+    pub append: Option<bool>,
+    /// Content encoding: `"utf8"` (default) or `"base64"`
+    pub encoding: Option<WriteEncoding>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -43,8 +58,12 @@ pub struct WriteFileMultiParams {
     pub sandbox: Option<String>,
     /// Absolute path or path relative to sandbox working directory
     pub path: String,
-    /// Full file content to write
+    /// File content to write (UTF-8 text or base64 when `encoding` is `"base64"`)
     pub content: String,
+    /// Append to the target file instead of overwriting it (defaults to false)
+    pub append: Option<bool>,
+    /// Content encoding: `"utf8"` (default) or `"base64"`
+    pub encoding: Option<WriteEncoding>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -70,7 +89,7 @@ pub fn tools(single: bool) -> Vec<Tool> {
             ),
             tool_def::<WriteFileSingleParams>(
                 "write_file",
-                "Write or overwrite a file inside the sandbox (creating parent directories if needed).",
+                "Write, overwrite, or append to a file inside the sandbox (supports utf8 and base64 encoding; creates parent directories if needed).",
             ),
             tool_def::<ListDirSingleParams>(
                 "list_dir",
@@ -82,13 +101,28 @@ pub fn tools(single: bool) -> Vec<Tool> {
             tool_def::<ReadFileMultiParams>("read_file", "Read a text file from inside a sandbox."),
             tool_def::<WriteFileMultiParams>(
                 "write_file",
-                "Write or overwrite a file inside a sandbox (creating parent directories if needed).",
+                "Write, overwrite, or append to a file inside a sandbox (supports utf8 and base64 encoding; creates parent directories if needed).",
             ),
             tool_def::<ListDirMultiParams>(
                 "list_dir",
                 "List entries in a directory inside a sandbox.",
             ),
         ]
+    }
+}
+
+fn decode_write_content(content: &str, encoding: WriteEncoding) -> Result<Vec<u8>, String> {
+    match encoding {
+        WriteEncoding::Utf8 => Ok(content.as_bytes().to_vec()),
+        WriteEncoding::Base64 => {
+            let cleaned: Vec<u8> = content
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            BASE64_STANDARD
+                .decode(&cleaned)
+                .map_err(|e| format!("invalid base64 content: {e}"))
+        }
     }
 }
 
@@ -130,18 +164,35 @@ pub async fn read_file(server: &SandboxServer, args: Option<JsonObject>) -> Call
 }
 
 pub async fn write_file(server: &SandboxServer, args: Option<JsonObject>) -> CallToolResult {
-    let (sandbox, path, content) = if server.config.is_fixed_single() {
+    let (sandbox, path, content, append, encoding) = if server.config.is_fixed_single() {
         let p: WriteFileSingleParams = match parse_args(args) {
             Ok(v) => v,
             Err(e) => return e,
         };
-        (None, p.path, p.content)
+        (
+            None,
+            p.path,
+            p.content,
+            p.append.unwrap_or(false),
+            p.encoding.unwrap_or_default(),
+        )
     } else {
         let p: WriteFileMultiParams = match parse_args(args) {
             Ok(v) => v,
             Err(e) => return e,
         };
-        (p.sandbox, p.path, p.content)
+        (
+            p.sandbox,
+            p.path,
+            p.content,
+            p.append.unwrap_or(false),
+            p.encoding.unwrap_or_default(),
+        )
+    };
+
+    let bytes = match decode_write_content(&content, encoding) {
+        Ok(b) => b,
+        Err(e) => return text_err(e),
     };
 
     let target = match server.resolve_target(sandbox.as_deref()) {
@@ -151,13 +202,16 @@ pub async fn write_file(server: &SandboxServer, args: Option<JsonObject>) -> Cal
 
     match server
         .backend
-        .write_file(&target, &path, content.as_bytes())
+        .write_file(&target, &path, &bytes, WriteFileOptions { append })
         .await
     {
-        Ok(report) => text_ok(format!(
-            "wrote {} bytes to {}:{}",
-            report.bytes_written, report.target, report.path
-        )),
+        Ok(report) => {
+            let verb = if report.appended { "appended" } else { "wrote" };
+            text_ok(format!(
+                "{verb} {} bytes to {}:{}",
+                report.bytes_written, report.target, report.path
+            ))
+        }
         Err(e) => text_err(e),
     }
 }
@@ -189,5 +243,50 @@ pub async fn list_dir(server: &SandboxServer, args: Option<JsonObject>) -> CallT
     {
         Ok(out) => text_ok(out),
         Err(e) => text_err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_utf8_returns_raw_bytes() {
+        assert_eq!(
+            decode_write_content("hello 世界\n", WriteEncoding::Utf8).unwrap(),
+            "hello 世界\n".as_bytes()
+        );
+    }
+
+    #[test]
+    fn decode_base64_ignores_whitespace_and_handles_binary() {
+        let decoded = decode_write_content("AG\n\t /+ \r\n", WriteEncoding::Base64).unwrap();
+        assert_eq!(decoded, vec![0x00, 0x6f, 0xfe]);
+        assert!(
+            decode_write_content("", WriteEncoding::Base64)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn decode_base64_rejects_invalid_input() {
+        let err = decode_write_content("not-valid-base64!!!", WriteEncoding::Base64).unwrap_err();
+        assert!(err.contains("invalid base64 content"));
+    }
+
+    #[test]
+    fn write_file_schema_exposes_append_and_encoding() {
+        for single in [true, false] {
+            let list = tools(single);
+            let tool = list.iter().find(|t| t.name == "write_file").unwrap();
+            let props = tool
+                .input_schema
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .unwrap();
+            assert!(props.contains_key("append"));
+            assert!(props.contains_key("encoding"));
+        }
     }
 }
