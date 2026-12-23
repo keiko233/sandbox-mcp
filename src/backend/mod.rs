@@ -60,11 +60,17 @@ pub struct LineRange {
     pub end_line: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriteFileOptions {
+    pub append: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WriteReport {
     pub bytes_written: usize,
     pub target: String,
     pub path: String,
+    pub appended: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +154,7 @@ pub trait TargetTransport: Send + Sync {
         target: &'a TargetSpec,
         path: &'a str,
         content: &'a [u8],
+        opts: WriteFileOptions,
     ) -> BoxFuture<'a, Result<WriteReport>>;
     fn list_dir<'a>(
         &'a self,

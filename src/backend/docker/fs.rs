@@ -1,15 +1,22 @@
 use anyhow::{Context, Result, anyhow};
-use bollard::query_parameters::{DownloadFromContainerOptions, UploadToContainerOptions};
+use bollard::{
+    container::LogOutput,
+    exec::StartExecResults,
+    models::ExecConfig,
+    query_parameters::{DownloadFromContainerOptions, UploadToContainerOptions},
+};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use std::{
     io::{Cursor, Read},
     path::Path,
+    time::Duration,
 };
 use tar::{Archive, Builder, Header};
+use tokio::io::AsyncWriteExt;
 
 use crate::{
-    backend::{LineRange, WriteReport, docker::DockerBackend},
+    backend::{LineRange, WriteFileOptions, WriteReport, docker::DockerBackend},
     config::TargetSpec,
 };
 
@@ -79,6 +86,7 @@ impl DockerBackend {
         target: &TargetSpec,
         path: &str,
         content: &[u8],
+        opts: WriteFileOptions,
     ) -> Result<WriteReport> {
         let container = &target.container;
         self.ensure_managed(container).await?;
@@ -116,6 +124,22 @@ impl DockerBackend {
             }
         }
 
+        if opts.append {
+            self.append_file_in_container(
+                container,
+                &abs_path,
+                content,
+                target.default_user.clone(),
+            )
+            .await?;
+            return Ok(WriteReport {
+                bytes_written: content.len(),
+                target: target.id.clone(),
+                path: abs_path,
+                appended: true,
+            });
+        }
+
         let mut tar_buf = Vec::new();
         {
             let mut builder = Builder::new(&mut tar_buf);
@@ -145,7 +169,146 @@ impl DockerBackend {
             bytes_written: content.len(),
             target: target.id.clone(),
             path: abs_path,
+            appended: false,
         })
+    }
+
+    async fn append_file_in_container(
+        &self,
+        container: &str,
+        abs_path: &str,
+        content: &[u8],
+        user: Option<String>,
+    ) -> Result<()> {
+        if content.is_empty() {
+            let res = self
+                .exec_raw(
+                    container,
+                    vec![
+                        "sh".into(),
+                        "-c".into(),
+                        r#": >> "$1""#.into(),
+                        "sandbox-mcp".into(),
+                        abs_path.to_string(),
+                    ],
+                    None,
+                    None,
+                    user,
+                    Some(10),
+                )
+                .await?;
+            if res.exit_code != 0 {
+                return Err(anyhow!(
+                    "failed to create/append '{abs_path}' (exit {}): {}",
+                    res.exit_code,
+                    res.stderr
+                ));
+            }
+            return Ok(());
+        }
+
+        // Prefer `head -c <len>` so the reader exits as soon as exact bytes arrive,
+        // avoiding hangs if an intermediate Docker proxy does not forward TCP half-close.
+        let exec = self
+            .docker
+            .create_exec(
+                container,
+                ExecConfig {
+                    attach_stdin: Some(true),
+                    attach_stdout: Some(true),
+                    attach_stderr: Some(true),
+                    tty: Some(false),
+                    cmd: Some(vec![
+                        "sh".into(),
+                        "-c".into(),
+                        r#"if head -c 0 </dev/null 2>/dev/null; then head -c "$2" >> "$1"; else cat >> "$1"; fi"#
+                            .into(),
+                        "sandbox-mcp".into(),
+                        abs_path.to_string(),
+                        content.len().to_string(),
+                    ]),
+                    user,
+                    ..Default::default()
+                },
+            )
+            .await
+            .with_context(|| format!("failed to create append exec in container '{container}'"))?;
+
+        let timeout = Duration::from_secs(self.default_timeout_secs);
+        let (write_res, stderr_buf) = tokio::time::timeout(timeout, async {
+            let started = self
+                .docker
+                .start_exec(&exec.id, None)
+                .await
+                .context("failed to start append exec")?;
+
+            let StartExecResults::Attached {
+                mut output,
+                mut input,
+            } = started
+            else {
+                return Err(anyhow!("append exec detached unexpectedly"));
+            };
+
+            let write_fut = async {
+                input
+                    .write_all(content)
+                    .await
+                    .context("failed to stream bytes to container stdin")?;
+                input
+                    .flush()
+                    .await
+                    .context("failed to flush container stdin")?;
+                let _ = input.shutdown().await;
+                Ok::<_, anyhow::Error>(())
+            };
+
+            let read_fut = async {
+                let mut stderr_buf = Vec::new();
+                let cap = self.max_output_bytes;
+                while let Some(chunk) = output.next().await {
+                    match chunk.context("append exec output stream error")? {
+                        LogOutput::StdErr { message } => {
+                            if stderr_buf.len() < cap {
+                                stderr_buf.extend_from_slice(&message);
+                            }
+                        }
+                        LogOutput::StdOut { .. }
+                        | LogOutput::Console { .. }
+                        | LogOutput::StdIn { .. } => {}
+                    }
+                }
+                Ok::<_, anyhow::Error>(stderr_buf)
+            };
+
+            let (write_res, read_res) = tokio::join!(write_fut, read_fut);
+            let stderr_buf = read_res?;
+            Ok::<_, anyhow::Error>((write_res, stderr_buf))
+        })
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "append to '{abs_path}' timed out after {}s",
+                timeout.as_secs()
+            )
+        })??;
+
+        let inspect = self
+            .docker
+            .inspect_exec(&exec.id)
+            .await
+            .context("failed to inspect append exec exit status")?;
+        let exit_code = inspect.exit_code.unwrap_or(-1);
+        if exit_code != 0 {
+            let stderr = String::from_utf8_lossy(&stderr_buf);
+            return Err(anyhow!(
+                "failed to append to '{abs_path}' (exit {exit_code}): {}",
+                stderr.trim()
+            ));
+        }
+
+        write_res?;
+        Ok(())
     }
 
     pub(super) async fn list_dir_in_target(

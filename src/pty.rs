@@ -556,7 +556,8 @@ pub fn strip_ansi(input: &str) -> String {
 mod tests {
     use super::*;
     use crate::backend::{
-        ExecRequest, ExecResult, LineRange, PtyAttachment, TargetHealth, WriteReport,
+        ExecRequest, ExecResult, LineRange, PtyAttachment, TargetHealth, WriteFileOptions,
+        WriteReport,
     };
     use futures_util::future::BoxFuture;
     use tokio::sync::mpsc;
@@ -647,6 +648,7 @@ mod tests {
             _t: &'a TargetSpec,
             _p: &'a str,
             _c: &'a [u8],
+            _o: WriteFileOptions,
         ) -> BoxFuture<'a, Result<WriteReport>> {
             Box::pin(async { Err(anyhow!("unused")) })
         }
