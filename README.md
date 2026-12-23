@@ -22,7 +22,7 @@ A lightweight, single-binary Rust MCP server for operating sandbox containers vi
 | PTY List | `pty_list` | Yes | Yes | No |
 | Filesystem | `read_file`, `write_file`, `list_dir` | Yes (`sandbox`) | Yes (`sandbox`) | Yes (no `sandbox` param) |
 
-`read_file` and `write_file` use the Docker archive API (tar streams) instead of shell escaping. `list_dir` supports both GNU and BusyBox/Alpine `ls`. `inspect_sandbox` in `dynamic` mode redacts sensitive environment variables (`PASSWORD`, `TOKEN`, `SECRET`, `API_KEY`, etc.).
+`read_file` and `write_file` stream raw bytes over `docker exec` with positional arguments (no shell escaping, full `pivot_root` and in-namespace mount compatibility, falling back to the Docker archive API only when `exec` is unavailable on stopped or shell-less containers). `list_dir` supports both GNU and BusyBox/Alpine `ls`. `inspect_sandbox` in `dynamic` mode redacts sensitive environment variables (`PASSWORD`, `TOKEN`, `SECRET`, `API_KEY`, etc.).
 
 ## Quick Start
 
@@ -37,7 +37,7 @@ docker compose up -d
 The default [docker-compose.yml](docker-compose.yml) runs:
 1. `docker-proxy` (`haproxy:alpine` + [docker/proxy/haproxy-fixed.cfg](docker/proxy/haproxy-fixed.cfg)) on internal `ctrl-net` — only allows `_ping`, `version`, container inspect/exec, exec start/resize/inspect, and archive GET/PUT.
 2. `sandbox-dev-init` — runs [docker/rootfs/init-rootfs.sh](docker/rootfs/init-rootfs.sh) once to unpack `SANDBOX_DEV_IMAGE` (any OCI image works) into the `sandbox-dev-rootfs` volume and writes `/.sandbox-rootfs-ready`.
-3. `sandbox-dev` — runs [docker/rootfs/boot-rootfs.sh](docker/rootfs/boot-rootfs.sh) with `cap_add: [SYS_ADMIN]` (no `privileged: true`) to `pivot_root` into `sandbox-dev-rootfs` on isolated `sandbox-net`. Because `pivot_root` runs in PID 1's mount namespace, `docker exec` and `docker archive` operate directly on the persistent rootfs.
+3. `sandbox-dev` — runs [docker/rootfs/boot-rootfs.sh](docker/rootfs/boot-rootfs.sh) with `cap_add: [SYS_ADMIN]` (no `privileged: true`) to `pivot_root` into `sandbox-dev-rootfs` on isolated `sandbox-net`. Because `pivot_root` runs in PID 1's mount namespace, `docker exec` (used by `exec_command`, `pty_*`, `read_file`, `write_file`, and `list_dir`) operates directly on the persistent rootfs.
 4. `sandbox-mcp` — connects only to `tcp://docker-proxy:2375` with zero raw Docker socket mount.
 
 To switch to `fixed-multi` or customize targets/PTY/CORS/allowlist settings, copy [config.example.toml](config.example.toml) to `config.toml` and uncomment the volume mount in [docker-compose.yml](docker-compose.yml).

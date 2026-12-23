@@ -47,11 +47,15 @@ pub struct ExecRequest {
     pub timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ExecResult {
     pub exit_code: i64,
     pub stdout: String,
     pub stderr: String,
+    pub timed_out: bool,
+    pub effective_timeout_secs: u64,
+    pub requested_timeout_secs: Option<u64>,
+    pub timeout_clamped: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

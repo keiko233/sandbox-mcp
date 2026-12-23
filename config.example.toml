@@ -28,6 +28,7 @@ backend = "docker"
 # bind = "0.0.0.0:8080"
 # public_url = "https://mcp.example.com"
 # timeout_secs = 30
+# max_timeout_secs = 50
 # max_output_bytes = 65536
 # cors_allowed_origins = ["https://app.example.com"]
 # stateless_mode = true

@@ -32,7 +32,19 @@ pub struct DockerBackend {
     pub(super) default_auto_remove: bool,
     pub(super) workspace_host_dir: Option<String>,
     pub(super) default_timeout_secs: u64,
+    pub(super) max_timeout_secs: u64,
     pub(super) max_output_bytes: usize,
+}
+
+fn join_workdir_and_rel_path(workdir: &str, rel_path: &str) -> String {
+    let wd = workdir.trim().trim_end_matches('/');
+    if wd.is_empty() {
+        format!("/{rel_path}")
+    } else if wd.starts_with('/') {
+        format!("{wd}/{rel_path}")
+    } else {
+        format!("/{wd}/{rel_path}")
+    }
 }
 
 impl DockerBackend {
@@ -59,6 +71,7 @@ impl DockerBackend {
             default_auto_remove: cfg.sandbox_default_auto_remove,
             workspace_host_dir: cfg.sandbox_workspace_host_dir.clone(),
             default_timeout_secs: cfg.timeout_secs,
+            max_timeout_secs: cfg.max_timeout_secs,
             max_output_bytes: cfg.max_output_bytes,
         })
     }
@@ -84,6 +97,14 @@ impl DockerBackend {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn resolve_timeout(&self, requested: Option<u64>) -> crate::config::ResolvedTimeout {
+        crate::config::resolve_exec_timeout(
+            self.default_timeout_secs,
+            self.max_timeout_secs,
+            requested,
+        )
     }
 
     pub(super) fn truncate(&self, s: String) -> String {
@@ -115,7 +136,7 @@ impl DockerBackend {
             return Ok(trimmed.to_string());
         }
         if let Some(wd) = target_workdir.map(str::trim).filter(|s| !s.is_empty()) {
-            return Ok(format!("{}/{}", wd.trim_end_matches('/'), trimmed));
+            return Ok(join_workdir_and_rel_path(wd, trimmed));
         }
         let info = self
             .docker
@@ -125,9 +146,9 @@ impl DockerBackend {
         let wd = info
             .config
             .and_then(|c| c.working_dir)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| self.default_workdir.clone());
-        Ok(format!("{}/{}", wd.trim_end_matches('/'), trimmed))
+        Ok(join_workdir_and_rel_path(&wd, trimmed))
     }
 
     pub async fn ping_daemon(&self) -> Result<String> {
@@ -294,4 +315,26 @@ pub(super) fn short_id(id: &str) -> String {
         .chars()
         .take(12)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_workdir_normalizes_root_and_relative_workdirs() {
+        assert_eq!(
+            join_workdir_and_rel_path("/workspace", "patches/0001.patch"),
+            "/workspace/patches/0001.patch"
+        );
+        assert_eq!(
+            join_workdir_and_rel_path("/workspace/", "foo.txt"),
+            "/workspace/foo.txt"
+        );
+        assert_eq!(join_workdir_and_rel_path("/", "foo.txt"), "/foo.txt");
+        assert_eq!(
+            join_workdir_and_rel_path("workspace", "foo.txt"),
+            "/workspace/foo.txt"
+        );
+    }
 }
