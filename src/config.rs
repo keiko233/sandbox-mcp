@@ -105,6 +105,11 @@ struct FileServerConfig {
     timeout_secs: Option<u64>,
     max_output_bytes: Option<usize>,
     cors_allowed_origins: Option<Vec<String>>,
+    stateless_mode: Option<bool>,
+    json_response: Option<bool>,
+    session_keep_alive_secs: Option<u64>,
+    sse_keep_alive_secs: Option<u64>,
+    max_request_body_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -220,6 +225,36 @@ pub struct Config {
     /// Allowed CORS origins (comma-separated in env; `*` allows any origin; empty disables wildcard CORS)
     #[arg(long, env = "MCP_CORS_ALLOWED_ORIGINS", value_delimiter = ',')]
     pub cors_allowed_origins: Vec<String>,
+
+    /// Serve MCP Streamable HTTP statelessly (no Mcp-Session-Id expiration or idle GET SSE stream)
+    #[arg(
+        long,
+        env = "MCP_STATELESS_MODE",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub stateless_mode: bool,
+
+    /// Return application/json instead of text/event-stream for simple stateless request-response calls
+    #[arg(
+        long,
+        env = "MCP_JSON_RESPONSE",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub json_response: bool,
+
+    /// Idle timeout in seconds for stateful MCP sessions when stateless_mode=false (0 = disabled)
+    #[arg(long, env = "MCP_SESSION_KEEP_ALIVE_SECS", default_value_t = 3600)]
+    pub session_keep_alive_secs: u64,
+
+    /// SSE keep-alive comment interval in seconds when streaming SSE responses (0 = disabled)
+    #[arg(long, env = "MCP_SSE_KEEP_ALIVE_SECS", default_value_t = 15)]
+    pub sse_keep_alive_secs: u64,
+
+    /// Maximum MCP HTTP POST request body size in bytes (defaults to 16 MiB)
+    #[arg(long, env = "MCP_MAX_REQUEST_BODY_BYTES", default_value_t = 16_777_216)]
+    pub max_request_body_bytes: usize,
 
     /// Enable built-in OAuth 2.1 Authorization Server (RFC 9728 / RFC 8414 / PKCE S256)
     #[arg(long, env = "MCP_OAUTH_ENABLED", default_value_t = true)]
@@ -404,6 +439,31 @@ impl Config {
             "cors_allowed_origins",
             self.cors_allowed_origins,
             file.server.cors_allowed_origins
+        );
+        set_if_default!(
+            "stateless_mode",
+            self.stateless_mode,
+            file.server.stateless_mode
+        );
+        set_if_default!(
+            "json_response",
+            self.json_response,
+            file.server.json_response
+        );
+        set_if_default!(
+            "session_keep_alive_secs",
+            self.session_keep_alive_secs,
+            file.server.session_keep_alive_secs
+        );
+        set_if_default!(
+            "sse_keep_alive_secs",
+            self.sse_keep_alive_secs,
+            file.server.sse_keep_alive_secs
+        );
+        set_if_default!(
+            "max_request_body_bytes",
+            self.max_request_body_bytes,
+            file.server.max_request_body_bytes
         );
 
         set_if_default!("oauth_enabled", self.oauth_enabled, file.oauth.enabled);
@@ -596,6 +656,9 @@ impl Config {
             ));
         }
 
+        if self.max_request_body_bytes == 0 {
+            return Err(anyhow!("server.max_request_body_bytes must be >= 1"));
+        }
         if self.pty_max_sessions_per_target == 0 {
             return Err(anyhow!("pty.max_sessions_per_target must be >= 1"));
         }

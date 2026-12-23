@@ -30,6 +30,11 @@ backend = "docker"
 # timeout_secs = 30
 # max_output_bytes = 65536
 # cors_allowed_origins = ["https://app.example.com"]
+# stateless_mode = true
+# json_response = true
+# session_keep_alive_secs = 3600
+# sse_keep_alive_secs = 15
+# max_request_body_bytes = 16777216
 
 [oauth]
 # OAuth 2.1 / static Bearer token / intranet IP allowlist settings.

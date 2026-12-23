@@ -20,10 +20,16 @@ use oauth::OAuthState;
 use pty::PtyManager;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService,
-    session::local::{LocalSessionManager, SessionConfig},
+    session::{
+        SessionState, SessionStore, SessionStoreError,
+        local::{LocalSessionManager, SessionConfig},
+    },
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration,
+};
 use templates::TemplateRegistry;
+use tokio::sync::RwLock;
 use tools::SandboxServer;
 use tower_http::{
     cors::{Any, CorsLayer},
@@ -36,6 +42,69 @@ struct HealthState {
     config: Arc<Config>,
     transport: DockerBackend,
     templates_count: usize,
+}
+
+/// In-memory [`SessionStore`] used in stateful mode (`MCP_STATELESS_MODE=false`) so
+/// requests carrying an expired/idle-reaped `Mcp-Session-Id` are transparently
+/// restored instead of failing with `404 Session not found`.
+#[derive(Default)]
+struct InMemorySessionStore {
+    sessions: RwLock<HashMap<String, SessionState>>,
+}
+
+impl SessionStore for InMemorySessionStore {
+    fn load<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Option<SessionState>, SessionStoreError>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { Ok(self.sessions.read().await.get(session_id).cloned()) })
+    }
+
+    fn store<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 str,
+        state: &'life2 SessionState,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionStoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.sessions
+                .write()
+                .await
+                .insert(session_id.to_owned(), state.clone());
+            Ok(())
+        })
+    }
+
+    fn delete<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionStoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.sessions.write().await.remove(session_id);
+            Ok(())
+        })
+    }
 }
 
 async fn healthz(State(state): State<HealthState>) -> impl IntoResponse {
@@ -164,9 +233,14 @@ async fn shutdown_signal() {
     }
 }
 
-fn local_session_manager_without_sse_priming() -> LocalSessionManager {
+fn optional_duration_secs(secs: u64) -> Option<Duration> {
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+fn build_local_session_manager(session_keep_alive_secs: u64) -> LocalSessionManager {
     let mut session_config = SessionConfig::default();
     session_config.sse_retry = None;
+    session_config.keep_alive = optional_duration_secs(session_keep_alive_secs);
 
     let mut session_manager = LocalSessionManager::default();
     session_manager.session_config = session_config;
@@ -216,8 +290,24 @@ fn build_allowed_hosts(public_url: &str, extra_hosts: Option<&str>) -> Vec<Strin
     allowed
 }
 
-fn streamable_http_config_without_sse_priming() -> StreamableHttpServerConfig {
-    StreamableHttpServerConfig::default().with_sse_retry(None)
+fn build_streamable_http_config(
+    stateless_mode: bool,
+    json_response: bool,
+    sse_keep_alive_secs: u64,
+    max_request_body_bytes: usize,
+    allowed_hosts: Vec<String>,
+) -> StreamableHttpServerConfig {
+    let mut config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(!stateless_mode)
+        .with_json_response(json_response)
+        .with_sse_retry(None)
+        .with_sse_keep_alive(optional_duration_secs(sse_keep_alive_secs))
+        .with_max_request_body_bytes(max_request_body_bytes)
+        .with_allowed_hosts(allowed_hosts);
+    if !stateless_mode {
+        config.session_store = Some(Arc::new(InMemorySessionStore::default()));
+    }
+    config
 }
 
 #[tokio::main]
@@ -269,11 +359,17 @@ async fn main() -> anyhow::Result<()> {
                 pty_for_mcp.clone(),
             ))
         },
-        local_session_manager_without_sse_priming().into(),
-        streamable_http_config_without_sse_priming().with_allowed_hosts(build_allowed_hosts(
-            &cfg.public_url,
-            std::env::var("MCP_ALLOWED_HOSTS").ok().as_deref(),
-        )),
+        build_local_session_manager(cfg.session_keep_alive_secs).into(),
+        build_streamable_http_config(
+            cfg.stateless_mode,
+            cfg.json_response,
+            cfg.sse_keep_alive_secs,
+            cfg.max_request_body_bytes,
+            build_allowed_hosts(
+                &cfg.public_url,
+                std::env::var("MCP_ALLOWED_HOSTS").ok().as_deref(),
+            ),
+        ),
     );
 
     let oauth_state = OAuthState::new(cfg.clone());
@@ -327,6 +423,9 @@ async fn main() -> anyhow::Result<()> {
         mode = %cfg.mode_label(),
         backend = ?cfg.backend,
         targets = cfg.targets.len(),
+        stateless_mode = cfg.stateless_mode,
+        json_response = cfg.json_response,
+        max_request_body_bytes = cfg.max_request_body_bytes,
         oauth_enabled = cfg.oauth_enabled,
         allowlist_entries = cfg.auth_allowlist_cidrs.len(),
         allowlist_only = cfg.auth_allowlist_only,
@@ -360,9 +459,9 @@ mod tests {
     use rmcp::{
         ServerHandler,
         model::{ServerCapabilities, ServerConfig},
+        transport::streamable_http_server::session::SessionManager,
     };
     use serde_json::{Value, json};
-    use std::time::Duration;
     use tower::ServiceExt;
 
     #[derive(Clone)]
@@ -412,12 +511,108 @@ mod tests {
         serde_json::from_str(first_data).expect("first SSE event was not JSON")
     }
 
+    fn default_test_hosts() -> Vec<String> {
+        build_allowed_hosts("http://localhost:8080", None)
+    }
+
     #[tokio::test]
-    async fn initialize_and_tools_list_do_not_start_with_sse_priming_event() {
+    async fn stateless_json_mode_serves_requests_and_large_bodies_without_sessions() {
         let service = StreamableHttpService::<TestServer, LocalSessionManager>::new(
             || Ok(TestServer),
-            local_session_manager_without_sse_priming().into(),
-            streamable_http_config_without_sse_priming(),
+            build_local_session_manager(3600).into(),
+            build_streamable_http_config(true, true, 15, 16_777_216, default_test_hosts()),
+        );
+
+        let init_response = service
+            .clone()
+            .oneshot(mcp_post(
+                None,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "mcp", "version": "0.1.0"}
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(init_response.status(), StatusCode::OK);
+        assert_eq!(
+            init_response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        assert!(init_response.headers().get("mcp-session-id").is_none());
+        let init_json: Value =
+            serde_json::from_str(&collect_body(init_response.map(Body::new)).await).unwrap();
+        assert_eq!(init_json["id"], 1);
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
+
+        let initialized_response = service
+            .clone()
+            .oneshot(mcp_post(
+                Some("stale-session-id"),
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(initialized_response.status(), StatusCode::ACCEPTED);
+
+        // Requests carrying a stale Mcp-Session-Id still succeed in stateless mode.
+        let list_response = service
+            .clone()
+            .oneshot(mcp_post(
+                Some("stale-session-id"),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/list",
+                    "params": {
+                        "_meta": {
+                            "padding": "x".repeat(64 * 1024)
+                        }
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list_response.status(), StatusCode::OK);
+        assert_eq!(
+            list_response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        let list_json: Value =
+            serde_json::from_str(&collect_body(list_response.map(Body::new)).await).unwrap();
+        assert_eq!(list_json["id"], 2);
+        assert!(list_json["result"]["tools"].is_array());
+
+        // GET /mcp returns 405 Method Not Allowed so clients do not hold idle SSE streams.
+        let get_req = Request::builder()
+            .method("GET")
+            .uri("http://localhost/mcp")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::empty())
+            .unwrap();
+        let get_response = service.clone().oneshot(get_req).await.unwrap();
+        assert_eq!(get_response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn stateful_mode_avoids_sse_priming_and_restores_evicted_sessions() {
+        let session_manager = Arc::new(build_local_session_manager(3600));
+        let service = StreamableHttpService::<TestServer, LocalSessionManager>::new(
+            || Ok(TestServer),
+            session_manager.clone(),
+            build_streamable_http_config(false, false, 15, 16_777_216, default_test_hosts()),
         );
 
         let init_response = service
@@ -467,6 +662,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(initialized_response.status(), StatusCode::ACCEPTED);
+
+        // Simulate idle eviction of the in-memory session worker; the store should restore it transparently.
+        session_manager
+            .close_session(&session_id.clone().into())
+            .await
+            .unwrap();
 
         let list_response = service
             .clone()
