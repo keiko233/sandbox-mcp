@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::{
-    backend::{ExecRequest, TargetTransport},
+    backend::{ExecRequest, ExecResult, TargetTransport},
     tools::{SandboxServer, parse_args, text_err, text_ok, tool_def},
 };
 
@@ -57,6 +57,13 @@ pub fn tool(single: bool) -> Tool {
             "Execute a one-shot command inside a sandbox (non-TTY, separated stdout/stderr and exit code).",
         )
     }
+}
+
+fn format_exec_result(res: &ExecResult) -> CallToolResult {
+    text_ok(format!(
+        "exit_code: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        res.exit_code, res.stdout, res.stderr
+    ))
 }
 
 pub async fn exec_command(server: &SandboxServer, args: Option<JsonObject>) -> CallToolResult {
@@ -124,17 +131,50 @@ pub async fn exec_command(server: &SandboxServer, args: Option<JsonObject>) -> C
         )
         .await
     {
-        Ok(res) => {
-            let text = format!(
-                "exit_code: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-                res.exit_code, res.stdout, res.stderr
-            );
-            if res.exit_code == 0 {
-                text_ok(text)
-            } else {
-                text_err(text)
-            }
-        }
+        // A completed child process with a non-zero exit code (e.g. `grep` no-match
+        // or failing checks) is a normal command outcome, not an MCP tool error.
+        Ok(res) => format_exec_result(&res),
         Err(e) => text_err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_text(result: &CallToolResult) -> &str {
+        result.content[0]
+            .as_text()
+            .expect("expected text content block")
+            .text
+            .as_str()
+    }
+
+    #[test]
+    fn zero_exit_code_returns_success_result() {
+        let res = format_exec_result(&ExecResult {
+            exit_code: 0,
+            stdout: "hello\n".into(),
+            stderr: String::new(),
+        });
+        assert_ne!(res.is_error, Some(true));
+        assert_eq!(
+            first_text(&res),
+            "exit_code: 0\n--- stdout ---\nhello\n\n--- stderr ---\n"
+        );
+    }
+
+    #[test]
+    fn nonzero_exit_code_returns_normal_tool_result() {
+        let res = format_exec_result(&ExecResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "pattern not found\n".into(),
+        });
+        assert_ne!(res.is_error, Some(true));
+        assert_eq!(
+            first_text(&res),
+            "exit_code: 1\n--- stdout ---\n\n--- stderr ---\npattern not found\n"
+        );
     }
 }
