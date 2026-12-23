@@ -35,6 +35,17 @@ pub struct DockerBackend {
     pub(super) max_output_bytes: usize,
 }
 
+fn join_workdir_and_rel_path(workdir: &str, rel_path: &str) -> String {
+    let wd = workdir.trim().trim_end_matches('/');
+    if wd.is_empty() {
+        format!("/{rel_path}")
+    } else if wd.starts_with('/') {
+        format!("{wd}/{rel_path}")
+    } else {
+        format!("/{wd}/{rel_path}")
+    }
+}
+
 impl DockerBackend {
     pub fn from_config(cfg: &Config) -> Result<Self> {
         let docker = if let Some(host) = &cfg.docker_host {
@@ -115,7 +126,7 @@ impl DockerBackend {
             return Ok(trimmed.to_string());
         }
         if let Some(wd) = target_workdir.map(str::trim).filter(|s| !s.is_empty()) {
-            return Ok(format!("{}/{}", wd.trim_end_matches('/'), trimmed));
+            return Ok(join_workdir_and_rel_path(wd, trimmed));
         }
         let info = self
             .docker
@@ -125,9 +136,9 @@ impl DockerBackend {
         let wd = info
             .config
             .and_then(|c| c.working_dir)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| self.default_workdir.clone());
-        Ok(format!("{}/{}", wd.trim_end_matches('/'), trimmed))
+        Ok(join_workdir_and_rel_path(&wd, trimmed))
     }
 
     pub async fn ping_daemon(&self) -> Result<String> {
@@ -294,4 +305,26 @@ pub(super) fn short_id(id: &str) -> String {
         .chars()
         .take(12)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_workdir_normalizes_root_and_relative_workdirs() {
+        assert_eq!(
+            join_workdir_and_rel_path("/workspace", "patches/0001.patch"),
+            "/workspace/patches/0001.patch"
+        );
+        assert_eq!(
+            join_workdir_and_rel_path("/workspace/", "foo.txt"),
+            "/workspace/foo.txt"
+        );
+        assert_eq!(join_workdir_and_rel_path("/", "foo.txt"), "/foo.txt");
+        assert_eq!(
+            join_workdir_and_rel_path("workspace", "foo.txt"),
+            "/workspace/foo.txt"
+        );
+    }
 }

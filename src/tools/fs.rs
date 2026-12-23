@@ -1,4 +1,7 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use base64::{
+    Engine as _, alphabet,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+};
 use rmcp::model::{CallToolResult, JsonObject, Tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -7,6 +10,11 @@ use crate::{
     backend::{LineRange, TargetTransport, WriteFileOptions},
     tools::{SandboxServer, parse_args, text_err, text_ok, tool_def},
 };
+
+const BASE64_LENIENT: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -120,7 +128,7 @@ fn decode_write_content(content: &str, encoding: WriteEncoding) -> Result<Vec<u8
                 .bytes()
                 .filter(|b| !b.is_ascii_whitespace())
                 .collect();
-            BASE64_STANDARD
+            BASE64_LENIENT
                 .decode(&cleaned)
                 .map_err(|e| format!("invalid base64 content: {e}"))
         }
@@ -260,9 +268,17 @@ mod tests {
     }
 
     #[test]
-    fn decode_base64_ignores_whitespace_and_handles_binary() {
+    fn decode_base64_ignores_whitespace_and_handles_padded_or_unpadded_binary() {
         let decoded = decode_write_content("AG\n\t /+ \r\n", WriteEncoding::Base64).unwrap();
         assert_eq!(decoded, vec![0x00, 0x6f, 0xfe]);
+        assert_eq!(
+            decode_write_content("aGVsbG8=", WriteEncoding::Base64).unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            decode_write_content("aGVsbG8", WriteEncoding::Base64).unwrap(),
+            b"hello"
+        );
         assert!(
             decode_write_content("", WriteEncoding::Base64)
                 .unwrap()
